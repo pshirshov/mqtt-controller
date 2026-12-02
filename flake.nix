@@ -36,8 +36,9 @@
         system:
         let
           pkgs = pkgsFor system;
-          pkgsBuild = import nixpkgs { system = "x86_64-linux"; };
-          frontend = pkgsBuild.callPackage ./nix/frontend.nix { };
+          # Build the frontend with the target system's pkgs set so aarch64
+          # closures carry no x86_64 build dependency.
+          frontend = pkgs.callPackage ./nix/frontend.nix { };
           source = pkgs.lib.cleanSourceWith {
             src = ./.;
             filter =
