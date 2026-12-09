@@ -10,7 +10,9 @@ use uuid::Uuid;
 use crate::config::Config;
 use crate::mqtt::MqttConfig;
 
-use super::scene_readback::{self, SceneRepair, SceneScan, SceneStatus, SceneTargetKey};
+use super::scene_readback::{
+    self, ScanProgress, SceneRepair, SceneScan, SceneStatus, SceneTargetKey,
+};
 use super::{ProvisionOptions, Z2mClient};
 
 const REVIEW_LIFETIME: Duration = Duration::from_secs(10 * 60);
@@ -31,6 +33,7 @@ pub struct Snapshot {
     pub room: Option<String>,
     pub finished_at: Option<DateTime<Utc>>,
     pub scan: Option<SceneScan>,
+    pub scan_progress: Option<ScanProgress>,
     pub review: Option<Uuid>,
     pub repairs: Vec<SceneRepair>,
     pub reconciliation: Option<String>,
@@ -107,6 +110,7 @@ impl ProvisioningHandle {
                 room: None,
                 finished_at: None,
                 scan: None,
+                scan_progress: None,
                 review: None,
                 repairs: Vec::new(),
                 reconciliation: None,
@@ -131,6 +135,7 @@ impl ProvisioningHandle {
         }
         if self.jobs.is_closed() {
             snapshot.phase = Phase::Idle;
+            snapshot.scan_progress = None;
             snapshot.review = None;
             snapshot.error = Some(RequestError::Unavailable.to_string());
         }
@@ -210,6 +215,7 @@ fn begin_scan(state: &mut State, room: Option<String>) {
     state.snapshot.room = room;
     state.snapshot.finished_at = None;
     state.snapshot.scan = None;
+    state.snapshot.scan_progress = Some(ScanProgress::LoadingInventory);
     state.snapshot.review = None;
     state.snapshot.repairs.clear();
     state.snapshot.error = None;
@@ -218,6 +224,7 @@ fn begin_scan(state: &mut State, room: Option<String>) {
 
 fn finish_scan(state: &mut State, result: anyhow::Result<SceneScan>) {
     state.snapshot.phase = Phase::Idle;
+    state.snapshot.scan_progress = None;
     state.snapshot.finished_at = Some(Utc::now());
     match result {
         Ok(scan) => {
@@ -262,20 +269,12 @@ async fn run(
         begin_scan(&mut state, None);
     }
     mqtt.client_id.push_str("-scenes");
-    let result = run_scan(&config, &mqtt, options.timeout, None).await;
-    finish_scan(
-        &mut state.lock().expect("provisioning state lock poisoned"),
-        result,
-    );
+    run_scan_job(&config, &mqtt, options.timeout, None, &state).await;
 
     while let Some(job) = jobs.recv().await {
         match job {
             Job::Scan(room) => {
-                let result = run_scan(&config, &mqtt, options.timeout, room.as_deref()).await;
-                finish_scan(
-                    &mut state.lock().expect("provisioning state lock poisoned"),
-                    result,
-                );
+                run_scan_job(&config, &mqtt, options.timeout, room.as_deref(), &state).await;
             }
             Job::Repair { compared, selected } => {
                 let result =
@@ -294,11 +293,33 @@ async fn run(
     }
 }
 
+async fn run_scan_job(
+    config: &Config,
+    mqtt: &MqttConfig,
+    timeout: Duration,
+    room: Option<&str>,
+    state: &Mutex<State>,
+) {
+    let result = run_scan(config, mqtt, timeout, room, |progress| {
+        state
+            .lock()
+            .expect("provisioning state lock poisoned")
+            .snapshot
+            .scan_progress = Some(progress);
+    })
+    .await;
+    finish_scan(
+        &mut state.lock().expect("provisioning state lock poisoned"),
+        result,
+    );
+}
+
 async fn run_scan(
     config: &Config,
     mqtt: &MqttConfig,
     timeout: Duration,
     room: Option<&str>,
+    report: impl FnMut(ScanProgress),
 ) -> anyhow::Result<SceneScan> {
     if config
         .rooms
@@ -311,7 +332,7 @@ async fn run_scan(
         });
     }
     let client = Z2mClient::connect_scene(mqtt.clone(), timeout).await?;
-    let result = scene_readback::scan(&client, config, room).await;
+    let result = scene_readback::scan(&client, config, room, report).await;
     client.shutdown().await;
     Ok(result?)
 }

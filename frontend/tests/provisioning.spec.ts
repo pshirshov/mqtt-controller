@@ -73,6 +73,38 @@ test('trusted network submits a reviewed repair without an admin key or Authoriz
   expect(calls).toEqual([{ payload: { review, selected: [key] }, authorization: undefined }]);
 });
 
+test('shows live scan progress without inventing a total before device planning', async ({ page }) => {
+  const snapshot = {
+    ...structuredClone(reviewed),
+    provisioning: { ...reviewed.provisioning, phase: 'scanning', scan: null as typeof reviewed.provisioning.scan | null,
+      scan_progress: { stage: 'loading_inventory' } as unknown },
+  };
+  await page.route('**/api/provisioning', route => route.fulfill({ json: snapshot }));
+  await page.goto('/#provisioning');
+  const bar = page.getByRole('progressbar', { name: 'Scene entries checked' });
+  await expect(page.getByText('Loading bridge inventory…')).toBeVisible();
+  await expect(bar).toHaveCount(0);
+  snapshot.provisioning.scan_progress = { stage: 'checking_adapter' };
+  await expect(page.getByText('Checking scene readback support…')).toBeVisible();
+  await expect(bar).toHaveCount(0);
+  snapshot.provisioning.scan_progress = {
+    stage: 'reading', completed: 1, total: 3,
+    current: { room_label: 'test-room', bulb: 'ceiling-b', endpoint: 11, scene_id: 2, scene_name: 'Evening' },
+  };
+  await expect(bar).toHaveAttribute('value', '1');
+  await expect(bar).toHaveAttribute('max', '3');
+  await expect(page.getByText('1 of 3 scene entries checked')).toBeVisible();
+  await expect(page.getByText(/Reading now: Test Room · Ceiling B \/ endpoint 11 · scene 2, Evening/i)).toBeVisible();
+  snapshot.provisioning.scan_progress = { stage: 'reading', completed: 3, total: 3, current: null };
+  await expect(bar).toHaveAttribute('value', '3');
+  await expect(page.getByText(/Reading now:/)).toHaveCount(0);
+  snapshot.provisioning.phase = 'idle';
+  snapshot.provisioning.scan = reviewed.provisioning.scan;
+  snapshot.provisioning.scan_progress = null;
+  await expect(bar).toHaveCount(0);
+  await expect(page.getByRole('table')).toBeVisible();
+});
+
 test('320px navigation reaches status-only provisioning without horizontal page scroll', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 740 });
   await page.route('**/api/provisioning', route => route.fulfill({ json: { ...reviewed, admin_configured: false } }));

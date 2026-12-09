@@ -15,6 +15,8 @@ use crate::config::{Config, Scene};
 use super::client::{ExistingDevice, ExistingGroup, SCENE_ADD_EPSILON, Z2mClient, Z2mClientError};
 
 const READ_PACE: Duration = Duration::from_millis(75);
+// Hue readback can quantize the encoded XY; 16 counts per axis is less than 0.00025.
+const SCENE_XY_TOLERANCE: u16 = 16;
 /// Allow Z2M's remove/add sequence to settle before the physical readback.
 const WRITE_SETTLE: Duration = Duration::from_millis(1500);
 
@@ -105,7 +107,14 @@ impl SceneDesired {
         a.state == b.state
             && a.transition_ds == b.transition_ds
             && (self.brightness.is_none() || a.brightness == b.brightness)
-            && (self.color_temp.is_none() || a.color_xy == b.color_xy)
+            && (self.color_temp.is_none()
+                || match (a.color_xy, b.color_xy) {
+                    (Some(a), Some(b)) => a
+                        .into_iter()
+                        .zip(b)
+                        .all(|(stored, desired)| stored.abs_diff(desired) <= SCENE_XY_TOLERANCE),
+                    _ => false,
+                })
     }
 }
 
@@ -185,12 +194,46 @@ pub enum ScenePlanError {
     AdapterUnavailable(Z2mClientError),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "stage", rename_all = "snake_case")]
+pub enum ScanProgress {
+    LoadingInventory,
+    CheckingAdapter,
+    Reading {
+        total: usize,
+        completed: usize,
+        current: Option<ScanEntry>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ScanEntry {
+    pub room_label: String,
+    pub bulb: String,
+    pub endpoint: u32,
+    pub scene_id: u8,
+    pub scene_name: String,
+}
+
+impl From<&SceneInspection> for ScanEntry {
+    fn from(entry: &SceneInspection) -> Self {
+        Self {
+            room_label: entry.room_label.clone(),
+            bulb: entry.bulb.clone(),
+            endpoint: entry.key.endpoint,
+            scene_id: entry.key.scene_id,
+            scene_name: entry.scene_name.clone(),
+        }
+    }
+}
+
 /// Scan configured endpoints without writing any Zigbee scene. `room`
 /// selects an exact config `Room::name`; `None` includes all rooms.
 pub async fn scan(
     client: &Z2mClient,
     config: &Config,
     room: Option<&str>,
+    mut report: impl FnMut(ScanProgress),
 ) -> Result<SceneScan, ScenePlanError> {
     client.require_scene_connection()?;
     if let Some(name) = room
@@ -206,6 +249,7 @@ pub async fn scan(
         return Ok(SceneScan::default());
     }
 
+    report(ScanProgress::LoadingInventory);
     let (devices, groups) = tokio::try_join!(client.fetch_devices(), client.fetch_groups())?;
     let mut scan = planned_entries(config, &devices, room)?;
     for entry in &mut scan.entries {
@@ -216,6 +260,7 @@ pub async fn scan(
     if !scan.entries.iter().any(|entry| entry.reason.is_none()) {
         return Ok(scan);
     }
+    report(ScanProgress::CheckingAdapter);
     if let Err(err) = client.probe_scene_view().await {
         scan.issues.push(SceneScanIssue {
             room: room.map(str::to_owned),
@@ -231,12 +276,29 @@ pub async fn scan(
         }
         return Ok(scan);
     }
+    let total = scan.entries.len();
+    let mut completed = scan
+        .entries
+        .iter()
+        .filter(|entry| entry.reason.is_some())
+        .count();
     for entry in scan
         .entries
         .iter_mut()
         .filter(|entry| entry.reason.is_none())
     {
+        report(ScanProgress::Reading {
+            total,
+            completed,
+            current: Some(ScanEntry::from(&*entry)),
+        });
         inspect(client, entry).await;
+        completed += 1;
+        report(ScanProgress::Reading {
+            total,
+            completed,
+            current: None,
+        });
         tokio::time::sleep(READ_PACE).await;
     }
     Ok(scan)

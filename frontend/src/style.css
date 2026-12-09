@@ -198,6 +198,9 @@ h1 { color: #19332f; font-size: 34px; line-height: 1.2; letter-spacing: -.045em;
 .button.primary:not(:disabled):hover { background: #1d5b4c; border-color: #1d5b4c; }
 .button.small { font-size: 11px; min-height: 27px; padding: 4px 8px; }
 .provisioning-status { margin-top: 20px; }
+.provisioning-progress { margin: 8px 0 12px; }
+.provisioning-progress progress { display: block; width: min(100%, 24rem); accent-color: #31826a; }
+.provisioning-progress small { display: block; margin-top: 4px; color: var(--muted); }
 .provisioning-actions { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; margin: 20px 0; }
 .provisioning-actions label { display: grid; gap: 4px; color: var(--muted); font-size: 12px; }
 .provisioning-actions input, .provisioning-actions select { min-height: 34px; max-width: 100%; }

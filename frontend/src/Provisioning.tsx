@@ -15,10 +15,17 @@ const inspection = z.object({
   status: z.enum(['match', 'mismatch', 'missing', 'unsupported', 'unknown']),
   observed: sceneFields.nullish(), expected: sceneFields.nullish(), reason: z.string().nullish(),
 });
+const scanProgress = z.discriminatedUnion('stage', [
+  z.object({ stage: z.literal('loading_inventory') }),
+  z.object({ stage: z.literal('checking_adapter') }),
+  z.object({ stage: z.literal('reading'), total: z.number().int().positive(), completed: z.number().int().nonnegative(),
+    current: z.object({ room_label: z.string(), bulb: z.string(), endpoint: z.number(), scene_id: z.number(), scene_name: z.string() }).nullable() }),
+]);
 const snapshotSchema = z.object({ admin_configured: z.boolean(), trusted_network: z.boolean().optional(), provisioning: z.object({
   phase: z.enum(['reconciling', 'scanning', 'repairing', 'idle']), rooms: z.array(z.string()),
   room: z.string().nullable(), finished_at: z.string().nullable(), review: z.string().nullable(),
   reconciliation: z.string().nullable(), error: z.string().nullable(),
+  scan_progress: scanProgress.nullish(),
   scan: z.object({ issues: z.array(z.object({ room: z.string().nullish(), bulb: z.string().nullish(), reason: z.string() })), entries: z.array(inspection) }).nullable(),
   repairs: z.array(z.object({
     key: sceneKey, status: z.enum(['verified', 'already_matching', 'changed', 'unconfirmed', 'unavailable']),
@@ -39,6 +46,20 @@ function sceneDescription(fields: SceneFields | null | undefined): string {
   return [fields.state, fields.brightness == null ? null : `level ${fields.brightness}`,
     fields.color_xy == null ? null : `XY ${fields.color_xy.join(', ')}`, `${fields.transition_ds / 10} s`]
     .filter(field => field != null).join(' · ');
+}
+
+function ScanProgress({ progress }: { progress: z.infer<typeof scanProgress> }) {
+  if (progress.stage !== 'reading') {
+    return <p className="page-subtitle" role="status">{progress.stage === 'loading_inventory'
+      ? 'Loading bridge inventory…' : 'Checking scene readback support…'}</p>;
+  }
+  const { completed, total, current } = progress;
+  return <div className="provisioning-progress">
+    <progress aria-label="Scene entries checked" value={completed} max={total} />
+    <p role="status"><strong>{completed} of {total} scene entries checked</strong>
+      {current !== null && <small>Reading now: {label(current.room_label)} · {label(current.bulb)} / endpoint {current.endpoint}
+        {' · scene '}{current.scene_id}, {current.scene_name}</small>}</p>
+  </div>;
 }
 
 export function Provisioning() {
@@ -113,6 +134,7 @@ export function Provisioning() {
     {data !== undefined && <>
       <p className="provisioning-status" role="status">Worker: <strong>{phaseLabel[data.phase]}</strong>
         {data.finished_at !== null && <> · Scan finished {new Date(data.finished_at).toLocaleString()}</>}</p>
+      {data.phase === 'scanning' && data.scan_progress != null && <ScanProgress progress={data.scan_progress} />}
       {data.reconciliation !== null && <p className="page-subtitle">Startup device and group reconciliation: {data.reconciliation}</p>}
       {data.error !== null && <p className="connection-banner" role="alert">{data.error}</p>}
       <div className="provisioning-actions">
