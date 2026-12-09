@@ -6,7 +6,9 @@ The NixOS module runs provisioning inside `mqtt-controller.service` on a separat
 
 Enable `smind.services.mqtt-controller.provisioning.sceneReadback` when the same NixOS host runs Zigbee2MQTT 2.14.3. This applies the [read-only bridge patch](../nix/zigbee2mqtt-scene-readback.md). A stock bridge does not return the `Enhanced View Scene` reply to MQTT. Its group/device inventory and optimistic state messages are not evidence of what a bulb stores. An unsupported or unresponsive bridge leaves scene readback unavailable and does not trigger a write.
 
-Set `smind.services.mqtt-controller.provisioning.adminKeyFile` to a runtime secret file (32–128 URL-safe ASCII characters, generated randomly). The daemon receives it as a systemd credential. The dashboard is status-only without a key. Start jobs through trusted HTTPS or a loopback tunnel; the admin key is sent only in the authorization header and is not saved by the dashboard. The existing operational dashboard's network access controls still apply.
+By default the dashboard is status-only. For a dashboard reachable only by trusted clients, set `smind.services.mqtt-controller.provisioning.trustedNetwork = true` to run jobs without a key. Anyone who can reach the dashboard can then initiate provisioning, so do not expose that listener to untrusted clients. Scene repairs still require a reviewed scan and explicit approval.
+
+Alternatively, set `smind.services.mqtt-controller.provisioning.adminKeyFile` to a runtime secret file (32–128 random URL-safe ASCII characters). The daemon receives it as a systemd credential. Start jobs through trusted HTTPS or a loopback tunnel; the admin key is sent only in the authorization header and is not saved by the dashboard.
 
 ## Scan, review, repair
 

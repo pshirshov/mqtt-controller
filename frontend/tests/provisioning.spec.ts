@@ -52,6 +52,27 @@ test('scans a scope, and submits only the selected compared entry after confirma
   ]);
 });
 
+test('trusted network submits a reviewed repair without an admin key or Authorization header', async ({ page }) => {
+  const snapshot = { ...structuredClone(reviewed), admin_configured: false, trusted_network: true };
+  const calls: unknown[] = [];
+  await page.route(/\/api\/provisioning(?:\/repair)?$/, async route => {
+    const request = route.request();
+    if (request.method() === 'GET') return route.fulfill({ json: snapshot });
+    calls.push({ payload: request.postDataJSON(), authorization: request.headers().authorization });
+    snapshot.provisioning.repairs = [{ key, status: 'verified' }];
+    return route.fulfill({ status: 202 });
+  });
+  await page.goto('/#provisioning');
+  await expect(page.getByRole('button', { name: 'Scan', exact: true })).toBeEnabled();
+  await expect(page.getByLabel('Admin key')).toHaveCount(0);
+  await expect(page.getByText('Status only', { exact: false })).toHaveCount(0);
+  await page.getByRole('checkbox', { name: 'Select Evening on ceiling-a' }).check();
+  await page.getByRole('button', { name: 'Review repairs (1)' }).click();
+  await page.getByRole('button', { name: 'Apply 1 repair' }).click();
+  await expect(page.getByText('Verified', { exact: true })).toBeVisible();
+  expect(calls).toEqual([{ payload: { review, selected: [key] }, authorization: undefined }]);
+});
+
 test('320px navigation reaches status-only provisioning without horizontal page scroll', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 740 });
   await page.route('**/api/provisioning', route => route.fulfill({ json: { ...reviewed, admin_configured: false } }));

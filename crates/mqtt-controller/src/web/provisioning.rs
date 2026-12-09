@@ -14,7 +14,14 @@ const MAX_REQUEST_BYTES: usize = 64 * 1024;
 #[derive(Clone)]
 pub struct ProvisioningWeb {
     service: ProvisioningHandle,
-    admin_key: Option<String>,
+    access: Access,
+}
+
+#[derive(Clone)]
+enum Access {
+    StatusOnly,
+    AdminKey(String),
+    TrustedNetwork,
 }
 
 impl ProvisioningWeb {
@@ -28,14 +35,30 @@ impl ProvisioningWeb {
                 "Provisioning admin key must have 32–128 URL-safe ASCII characters"
             );
         }
-        Ok(Self { service, admin_key })
+        Ok(Self {
+            service,
+            access: admin_key.map_or(Access::StatusOnly, Access::AdminKey),
+        })
+    }
+
+    pub fn trusted_network(service: ProvisioningHandle) -> Self {
+        Self {
+            service,
+            access: Access::TrustedNetwork,
+        }
     }
 
     fn authorize(&self, headers: &HeaderMap) -> Result<(), ApiError> {
-        let expected = self.admin_key.as_ref().ok_or(ApiError(
-            StatusCode::FORBIDDEN,
-            "Provisioning admin access is not configured".into(),
-        ))?;
+        let expected = match &self.access {
+            Access::StatusOnly => {
+                return Err(ApiError(
+                    StatusCode::FORBIDDEN,
+                    "Provisioning access is not configured".into(),
+                ));
+            }
+            Access::AdminKey(key) => key,
+            Access::TrustedNetwork => return reject_cross_origin(headers),
+        };
         let supplied = headers
             .get(header::AUTHORIZATION)
             .and_then(|value| value.to_str().ok())
@@ -51,6 +74,31 @@ impl ProvisioningWeb {
     }
 }
 
+fn reject_cross_origin(headers: &HeaderMap) -> Result<(), ApiError> {
+    if let Some(origin) = headers.get(header::ORIGIN)
+        && !origin
+            .to_str()
+            .ok()
+            .and_then(|value| {
+                value
+                    .strip_prefix("http://")
+                    .or_else(|| value.strip_prefix("https://"))
+            })
+            .is_some_and(|authority| {
+                headers
+                    .get(header::HOST)
+                    .and_then(|host| host.to_str().ok())
+                    .is_some_and(|host| host.eq_ignore_ascii_case(authority))
+            })
+    {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "Cross-origin provisioning is not allowed".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn router(state: ProvisioningWeb) -> Router {
     Router::new()
         .route("/api/provisioning", get(snapshot))
@@ -64,7 +112,8 @@ async fn snapshot(State(web): State<ProvisioningWeb>) -> Response {
     (
         [(header::CACHE_CONTROL, "no-store")],
         Json(serde_json::json!({
-            "admin_configured": web.admin_key.is_some(),
+            "admin_configured": matches!(web.access, Access::AdminKey(_)),
+            "trusted_network": matches!(web.access, Access::TrustedNetwork),
             "provisioning": web.service.snapshot(),
         })),
     )

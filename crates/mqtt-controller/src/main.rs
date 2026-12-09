@@ -163,9 +163,13 @@ struct DaemonArgs {
     #[arg(long)]
     provision: bool,
 
-    /// Separate secret for dashboard provisioning jobs; omit for status-only access.
+    /// Separate secret for dashboard provisioning jobs.
     #[arg(long, requires_all = ["provision", "web_port"])]
     provision_admin_key_file: Option<PathBuf>,
+
+    /// Permit provisioning jobs from anyone who can reach the trusted dashboard.
+    #[arg(long, requires_all = ["provision", "web_port"], conflicts_with = "provision_admin_key_file")]
+    provision_trusted_network: bool,
 }
 
 /// Initialize the tracing subscriber.
@@ -346,6 +350,10 @@ async fn run_daemon(args: DaemonArgs) -> Result<()> {
 
         let provisioning = provisioning.map(|handle| {
             use mqtt_controller::web::provisioning::ProvisioningWeb;
+            if args.provision_trusted_network {
+                tracing::info!("provisioning jobs enabled for trusted dashboard network");
+                return ProvisioningWeb::trusted_network(handle);
+            }
             let configured = (|| {
                 let key = args.provision_admin_key_file.as_ref().map(|path| {
                     std::fs::read_to_string(path)

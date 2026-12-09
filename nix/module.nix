@@ -177,14 +177,19 @@ in
     provisioning = {
       sceneReadback = lib.mkEnableOption "the Zigbee2MQTT scene-table readback patch";
 
+      trustedNetwork = lib.mkEnableOption ''
+        provisioning scan and repair controls without a key. Enable only when
+        all clients that can reach the dashboard are trusted to change scenes
+      '';
+
       adminKeyFile = lib.mkOption {
         type = lib.types.nullOr lib.types.path;
         default = null;
         description = ''
           Separate runtime credential for starting provisioning jobs in the web dashboard.
           Use a random URL-safe token with at least 32 characters and only submit it via
-          a trusted HTTPS proxy or through a loopback tunnel. Without a credential the
-          dashboard shows status but cannot start scans or repairs.
+          a trusted HTTPS proxy or through a loopback tunnel. Without a credential
+          or trustedNetwork, the dashboard shows status but cannot start jobs.
         '';
       };
     };
@@ -289,8 +294,12 @@ in
 
       assertions = [
         {
-          assertion = cfg.provisioning.adminKeyFile == null || cfg.web.enable;
-          message = "mqtt-controller: provisioning.adminKeyFile requires web.enable";
+          assertion = cfg.web.enable || (cfg.provisioning.adminKeyFile == null && !cfg.provisioning.trustedNetwork);
+          message = "mqtt-controller: provisioning dashboard access requires web.enable";
+        }
+        {
+          assertion = !cfg.provisioning.trustedNetwork || cfg.provisioning.adminKeyFile == null;
+          message = "mqtt-controller: choose provisioning.trustedNetwork or provisioning.adminKeyFile, not both";
         }
       ];
 
@@ -328,6 +337,7 @@ in
               --z2m-ws-url ${z2mWsUrl} \
               --zwave-ws-url ${zwaveWsUrl} \
               --timezone ${cfg.timezone} --provision \
+              ${lib.optionalString cfg.provisioning.trustedNetwork "--provision-trusted-network"} \
               ${lib.optionalString (cfg.provisioning.adminKeyFile != null) ''--provision-admin-key-file "$CREDENTIALS_DIRECTORY/provision-admin"''} \
               ${lib.optionalString cfg.web.enable "--web-port ${toString cfg.web.port} --web-assets-dir ${cfg.package}/share/mqtt-controller/web --web-history-db /var/lib/mqtt-controller/heating-history.db"}
           '';

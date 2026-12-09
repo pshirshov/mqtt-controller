@@ -26,12 +26,24 @@ async fn http(
     key: Option<&str>,
     body: &str,
 ) -> (u16, Value) {
+    http_with_origin(address, method, path, key, body, None).await
+}
+
+async fn http_with_origin(
+    address: SocketAddr,
+    method: &str,
+    path: &str,
+    key: Option<&str>,
+    body: &str,
+    origin: Option<&str>,
+) -> (u16, Value) {
     let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+    let origin = origin.map_or_else(String::new, |value| format!("Origin: {value}\r\n"));
     let authorization = key.map_or_else(String::new, |key| {
         format!("Authorization: Bearer {key}\r\n")
     });
     let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{authorization}\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{authorization}{origin}\r\n{body}",
         body.len()
     );
     socket.write_all(request.as_bytes()).await.unwrap();
@@ -184,5 +196,85 @@ async fn only_the_current_scan_revision_can_authorize_a_repair() {
     let second = receive_review().await;
     assert_ne!(first, second);
     assert_eq!(worker.repair(first, vec![]), Err(RequestError::StaleReview));
+    task.abort();
+}
+
+#[tokio::test]
+async fn only_explicit_trusted_network_mode_accepts_keyless_same_origin_jobs() {
+    let broker = common::TestBroker::start().await;
+    let config = serde_json::from_value(serde_json::json!({"rooms": []})).unwrap();
+    let mqtt = MqttConfig::new("127.0.0.1", broker.port, "test", "", "trusted-provisioning");
+    let (worker, task) = ProvisioningHandle::spawn(
+        Arc::new(config),
+        mqtt,
+        "ws://127.0.0.1:1".into(),
+        ProvisionOptions {
+            timeout: Duration::from_millis(100),
+            fetch_attempts: 1,
+            fetch_retry: Duration::ZERO,
+            ..ProvisionOptions::default()
+        },
+    );
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while worker.snapshot().phase != Phase::Idle {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("worker did not finish startup");
+    let directory = tempfile::tempdir().unwrap();
+    let history = HeatingHistory::open(&directory.path().join("history.db"))
+        .await
+        .unwrap();
+    for (access, expected) in [
+        (ProvisioningWeb::new(worker.clone(), None).unwrap(), 403),
+        (ProvisioningWeb::trusted_network(worker.clone()), 202),
+    ] {
+        let (commands, _command_rx) = mpsc::channel(1);
+        let (updates, _) = broadcast::channel(1);
+        let (address, web_task) = bind_and_start_web_server(
+            "127.0.0.1:0".parse().unwrap(),
+            commands,
+            updates,
+            directory.path().into(),
+            None,
+            history.clone(),
+            Some(access),
+        )
+        .await
+        .unwrap();
+        let (_, snapshot) = http(address, "GET", "/api/provisioning", None, "").await;
+        assert_eq!(snapshot["trusted_network"], expected == 202);
+        assert_eq!(snapshot["admin_configured"], false);
+        let scan = "/api/provisioning/scan";
+        let body = r#"{"room":null}"#;
+        assert_eq!(
+            http_with_origin(
+                address,
+                "POST",
+                scan,
+                None,
+                body,
+                Some("https://other.invalid")
+            )
+            .await
+            .0,
+            403
+        );
+        assert_eq!(
+            http_with_origin(
+                address,
+                "POST",
+                scan,
+                None,
+                body,
+                Some(&format!("http://{address}"))
+            )
+            .await
+            .0,
+            expected
+        );
+        web_task.abort();
+    }
     task.abort();
 }

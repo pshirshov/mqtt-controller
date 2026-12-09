@@ -15,7 +15,7 @@ const inspection = z.object({
   status: z.enum(['match', 'mismatch', 'missing', 'unsupported', 'unknown']),
   observed: sceneFields.nullish(), expected: sceneFields.nullish(), reason: z.string().nullish(),
 });
-const snapshotSchema = z.object({ admin_configured: z.boolean(), provisioning: z.object({
+const snapshotSchema = z.object({ admin_configured: z.boolean(), trusted_network: z.boolean().optional(), provisioning: z.object({
   phase: z.enum(['reconciling', 'scanning', 'repairing', 'idle']), rooms: z.array(z.string()),
   room: z.string().nullable(), finished_at: z.string().nullable(), review: z.string().nullable(),
   reconciliation: z.string().nullable(), error: z.string().nullable(),
@@ -78,7 +78,8 @@ export function Provisioning() {
   const repairs = new Map((data?.repairs ?? []).map(item => [keyOf(item.key), item]));
   const secure = window.isSecureContext;
   const adminConfigured = snapshot?.admin_configured === true;
-  const canStart = secure && adminConfigured && secret.length >= 32 && !submitting && loadError === null && data?.phase === 'idle';
+  const trustedNetwork = snapshot?.trusted_network === true;
+  const canStart = (trustedNetwork || (secure && adminConfigured && secret.length >= 32)) && !submitting && loadError === null && data?.phase === 'idle';
 
   async function submit(action: 'scan' | 'repair') {
     if (!canStart || (action === 'repair' && (review === null || selected.length === 0))) return;
@@ -89,7 +90,7 @@ export function Provisioning() {
         review, selected: entries.filter(item => selected.includes(keyOf(item.key))).map(item => item.key),
       };
       const response = await fetch(`${statusApi}/${action}`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${secret}` },
+        method: 'POST', headers: { 'Content-Type': 'application/json', ...(trustedNetwork ? {} : { Authorization: `Bearer ${secret}` }) },
         body: JSON.stringify(payload),
       });
       if (!response.ok) {
@@ -124,7 +125,7 @@ export function Provisioning() {
         <button className="button primary" disabled={!canStart || selected.length === 0} onClick={() => dialog.current?.showModal()}>
           Review repairs ({selected.length})</button>
       </div>
-      {!adminConfigured && <p className="page-subtitle">Status only: provisioning admin access is not configured.</p>}
+      {!adminConfigured && !trustedNetwork && <p className="page-subtitle">Status only: provisioning access is not configured.</p>}
       {adminConfigured && !secure && <p className="page-subtitle">Use a trusted HTTPS address or a loopback tunnel to start jobs.</p>}
       {message !== null && <p className="command-feedback" role="status">{message}</p>}
       {data.scan !== null && data.scan.issues.length > 0 && <ul className="connection-banner" aria-label="Scan diagnostics">
