@@ -6,6 +6,7 @@ import { ValveBoostControls } from './ValveBoostControls';
 import { ValveScheduleControls } from './ValveScheduleControls';
 import { LightScheduleControls, MotionScheduleControls } from './LightScheduleControls';
 import { PlugScheduleControls } from './PlugScheduleControls';
+import { Provisioning } from './Provisioning';
 import { describeAction } from './AutomationRows';
 import { totalPlugEnergyKwh } from './energy';
 import { age, duration, label, temperature, valveTarget } from './format';
@@ -13,12 +14,12 @@ import type { ActualMeta, HeatingZone, Light, Plug, PlugPowerHistory, Room, Targ
 import { DashboardClient, type CommandStatus, type HistoryStatus, type Timed } from './store';
 
 type DevicePage = 'lights' | 'plugs' | 'heating';
-type Page = DevicePage | 'energy/plugs' | 'energy/heating';
+type Page = DevicePage | 'energy/plugs' | 'energy/heating' | 'provisioning';
 interface NavigationTarget { page: Page; section: string | null }
 const PAGES: DevicePage[] = ['lights', 'plugs', 'heating'];
 function currentPage(): Page {
   const hash = window.location.hash.slice(1);
-  return hash === 'plugs' || hash === 'heating' || hash === 'energy/plugs' || hash === 'energy/heating' ? hash : 'lights';
+  return hash === 'plugs' || hash === 'heating' || hash === 'energy/plugs' || hash === 'energy/heating' || hash === 'provisioning' ? hash : 'lights';
 }
 
 function plugRoom(plug: Timed<Plug>): string { return plug.value.room ?? 'unassigned'; }
@@ -37,7 +38,8 @@ export function App({ client }: { client: DashboardClient }) {
   const [page, setPage] = useState<Page>(currentPage);
   const [navigationTarget, setNavigationTarget] = useState<NavigationTarget | null>(null);
   const energy = page === 'energy/plugs' || page === 'energy/heating';
-  const category: DevicePage = page === 'energy/plugs' ? 'plugs' : page === 'energy/heating' ? 'heating' : page;
+  const maintenance = page === 'provisioning';
+  const category: DevicePage = page === 'energy/plugs' ? 'plugs' : page === 'energy/heating' ? 'heating' : page === 'provisioning' ? 'lights' : page;
   const [search, setSearch] = useState('');
   const navigate = (target: NavigationTarget) => {
     setSearch('');
@@ -106,6 +108,8 @@ export function App({ client }: { client: DashboardClient }) {
           {sections.map(name => <button key={name} type="button" aria-controls={sectionId(name)} onClick={() => scrollToSection(name)}>{label(name)}</button>)}
         </div>}
       </Fragment>)}</nav>
+      <span className="nav-caption energy-nav-caption">MAINTENANCE</span>
+      <nav aria-label="Maintenance navigation"><a href="#provisioning" aria-current={maintenance ? 'page' : undefined} className={maintenance ? 'nav-link selected' : 'nav-link'}>Provisioning</a></nav>
       <MobileNavigation page={page} category={category} onNavigate={navigate} sections={{
         lights: [...new Set(state.rooms.map(room => room.value.room))],
         plugs: [...new Set(state.plugs.map(plugRoom))],
@@ -114,6 +118,7 @@ export function App({ client }: { client: DashboardClient }) {
       <div className="sidebar-foot"><span className="small-dot" /> Your home, at a glance<small>Live device state & controls</small></div>
     </aside>
     <main>
+      {maintenance ? <Provisioning /> : <>
       <header className="page-header"><div><p className="eyebrow">{energy ? 'HOME ENERGY' : 'HOME CONTROLS'}</p><h1>{energy ? `Energy · ${label(category)}` : label(category)}</h1><p className="page-subtitle">{state.receivedAt === null ? 'Connecting to your home…' : page === 'energy/heating' ? 'Relay activity, valve temperatures and heat-pump electricity · last 24h' : subtitles[category]}</p></div>
         <ConnectionIndicator health={state.health} retry={() => client.connection.retry()} />
       </header>
@@ -132,6 +137,7 @@ export function App({ client }: { client: DashboardClient }) {
         : <div className="heating-zones">{zones.map(zone => <HeatingCard key={zone.value.name} zone={zone} live={state.ready} histories={state.histories} client={client} />)}</div>}
       {state.receivedAt !== null && page !== 'energy/heating' && (category === 'lights' ? rooms.length : category === 'plugs' ? plugs.length : zones.length) === 0 && <div className="empty-state"><Icon kind={category} /><h2>{query === '' ? `No ${category} configured` : 'Nothing matches this search'}</h2>{query !== '' && <button className="button" onClick={() => setSearch('')}>Clear search</button>}</div>}
       <footer className="page-footer">Requested state is what the controller wants. Reported state is what the device last confirmed.</footer>
+      </>}
     </main>
   </div>;
 }
@@ -164,7 +170,8 @@ function MobileNavigation({ page, category, sections, onNavigate }: {
       className={`nav-link${category === item ? ' selected' : ''}`} aria-haspopup="dialog" aria-expanded={menu === item}
       aria-controls="mobile-navigation-popup" onClick={() => setMenu(item)}>
       <Icon kind={item} /><span>{label(item)}</span><span className="nav-chevron" aria-hidden="true">▾</span>
-    </button>)}</nav>
+    </button>)}<a className={`nav-link${page === 'provisioning' ? ' selected' : ''}`} href="#provisioning"
+      aria-current={page === 'provisioning' ? 'page' : undefined}>Provisioning</a></nav>
     <dialog ref={popup} id="mobile-navigation-popup" className="mobile-menu" aria-labelledby="mobile-menu-title"
       onClose={() => setMenu(null)} onClick={event => { if (event.target === event.currentTarget) setMenu(null); }}>
       {menu !== null && destination !== null && <div className="mobile-menu-content">

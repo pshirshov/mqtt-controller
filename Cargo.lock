@@ -2040,6 +2040,7 @@ dependencies = [
  "rumqttd",
  "serde",
  "serde_json",
+ "subtle",
  "sunrise",
  "tempfile",
  "thiserror 2.0.20",
@@ -4160,6 +4161,7 @@ dependencies = [
  "getrandom 0.4.3",
  "js-sys",
  "rand 0.10.2",
+ "serde_core",
  "sha1_smol",
  "wasm-bindgen",
 ]

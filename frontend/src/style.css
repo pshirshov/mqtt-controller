@@ -197,6 +197,18 @@ h1 { color: #19332f; font-size: 34px; line-height: 1.2; letter-spacing: -.045em;
 .button.primary { background: #276d5c; border-color: #276d5c; color: #f5fcf7; }
 .button.primary:not(:disabled):hover { background: #1d5b4c; border-color: #1d5b4c; }
 .button.small { font-size: 11px; min-height: 27px; padding: 4px 8px; }
+.provisioning-status { margin-top: 20px; }
+.provisioning-actions { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; margin: 20px 0; }
+.provisioning-actions label { display: grid; gap: 4px; color: var(--muted); font-size: 12px; }
+.provisioning-actions input, .provisioning-actions select { min-height: 34px; max-width: 100%; }
+.provisioning-results { overflow: auto; margin-top: 24px; }
+.provisioning-results table { width: 100%; border-collapse: collapse; }
+.provisioning-results :is(caption, th, td) { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--line); }
+.provisioning-results caption { font-weight: 700; }
+.provisioning-results small { display: block; margin-top: 4px; color: var(--muted); }
+.provisioning-review { padding: 20px; }
+.provisioning-review p { margin-top: 10px; }
+.provisioning-review .provisioning-actions { justify-content: flex-end; margin-bottom: 0; }
 .freshness { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; font-size: 11px; color: #a0aaa3; margin: 17px 0; }
 .freshness-dot { width: 4px; height: 4px; border-radius: 50%; background: #a8b0a8; }
 .freshness-dot.fresh { background: #71a486; }
@@ -349,8 +361,9 @@ summary { cursor: pointer; }
   .brand-mark { font-size: 30px; }
   .brand small, .nav-caption, .sidebar-foot { display: none; }
   .brand > span:last-child { display: none; }
-  .sidebar nav[aria-label="Main navigation"], .sidebar nav[aria-label="Energy navigation"] { display: none; }
-  .sidebar .mobile-navigation { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 2px; min-width: 0; grid-column: 2; grid-row: 1; }
+  .sidebar nav[aria-label="Main navigation"], .sidebar nav[aria-label="Energy navigation"], .sidebar nav[aria-label="Maintenance navigation"] { display: none; }
+  .sidebar .mobile-navigation { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 2px; min-width: 0; grid-column: 2; grid-row: 1; }
+  .mobile-navigation a[href='#provisioning'] { font-size: 10px; padding-inline: 1px; }
   .mobile-navigation .nav-link { border: 0; color: inherit; background: transparent; min-height: 48px; padding: 10px 4px; gap: 5px; justify-content: center; }
   .mobile-navigation .nav-link.selected { background: #22443f; color: #a6e0c8; }
   .nav-chevron { font-size: 10px; }

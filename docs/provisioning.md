@@ -1,0 +1,17 @@
+# Controller provisioning
+
+The NixOS module runs provisioning inside `mqtt-controller.service` on a separate MQTT connection. Startup reconciles names, descriptions, groups, memberships and device options against Nix, then scans the configured scenes. Neither is awaited by the live automation loop. A failed stage is shown in **Maintenance → Provisioning** and logged by `mqtt-controller.service`; it does not restart the controller. The standalone `provision` subcommand is for non-scene recovery only; stop the daemon before using it. It no longer rewrites scene tables. Its explicit `--force-options` and `--prune` recovery options still apply to non-scene settings.
+
+## Scene support and permissions
+
+Enable `smind.services.mqtt-controller.provisioning.sceneReadback` when the same NixOS host runs Zigbee2MQTT 2.14.3. This applies the [read-only bridge patch](../nix/zigbee2mqtt-scene-readback.md). A stock bridge does not return the `Enhanced View Scene` reply to MQTT. Its group/device inventory and optimistic state messages are not evidence of what a bulb stores. An unsupported or unresponsive bridge leaves scene readback unavailable and does not trigger a write.
+
+Set `smind.services.mqtt-controller.provisioning.adminKeyFile` to a runtime secret file (32–128 URL-safe ASCII characters, generated randomly). The daemon receives it as a systemd credential. The dashboard is status-only without a key. Start jobs through trusted HTTPS or a loopback tunnel; the admin key is sent only in the authorization header and is not saved by the dashboard. The existing operational dashboard's network access controls still apply.
+
+## Scan, review, repair
+
+1. Select all lighting groups or one group, then click **Scan**. The controller reads the scene table for each configured member, keyed by bulb IEEE address, endpoint, group ID, and scene ID. Scan does not recall a scene or change the light state.
+2. A matching entry is skipped. A known mismatch or an explicit device `NOT_FOUND` can be selected. A timeout, unsupported readback, bad reply, or unconfirmed group membership cannot. Color temperature is compared using the raw XY coordinates the converter writes, and transitions in Zigbee protocol units. Scene labels in Zigbee2MQTT are metadata, not on-bulb fields this comparison owns.
+3. **Review repairs** shows the exact entries. Apply consumes that scan revision. The worker skips entries whose compared values changed, and targets only the selected endpoints, not the group. It reads again after the write; **Verified** means the bulb responded with matching managed fields. It does not mean someone observed the light turn on.
+
+Repair replaces the whole selected scene entry, not just the fields shown. It does not preserve unmanaged extensions on that entry. The stock targeted `scene_add` converter removes an entry before adding it. A failure during repair can leave the entry missing; write attempts without matching readback are shown as **Not verified**, and are not automatically repeated. Run another scan before any subsequent repair. No automatic scene writes or group pruning occur on startup.

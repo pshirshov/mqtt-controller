@@ -5,13 +5,8 @@
   ...
 }:
 
-# Unified MQTT lighting controller (replaces bento `mqtt-automation` rule
-# engine + python `hue-setup` z2m provisioner). One binary, two units:
-#   mqtt-controller-provision.service  (oneshot, after z2m + mosquitto)
-#   mqtt-controller.service            (long-running, after provision)
-# Both consume one JSON config rendered from
-# `smind.services.mqtt-controller.config`, matching the `Config` schema in
-# `crates/mqtt-controller/src/config/mod.rs`.
+# The long-running controller and its provisioning worker use the same
+# rendered JSON config and different MQTT connections.
 
 let
   cfg = config.smind.services.mqtt-controller;
@@ -32,7 +27,7 @@ in
       type = lib.types.attrsOf lib.types.anything;
       default = { };
       description = ''
-        Unified config consumed by both the provisioner and the daemon.
+        Unified config consumed by the daemon and its provisioning worker.
         Rendered as JSON. The structure must match the `Config` type in
         `crates/mqtt-controller/src/config/mod.rs`:
 
@@ -179,6 +174,21 @@ in
       };
     };
 
+    provisioning = {
+      sceneReadback = lib.mkEnableOption "the Zigbee2MQTT scene-table readback patch";
+
+      adminKeyFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.path;
+        default = null;
+        description = ''
+          Separate runtime credential for starting provisioning jobs in the web dashboard.
+          Use a random URL-safe token with at least 32 characters and only submit it via
+          a trusted HTTPS proxy or through a loopback tunnel. Without a credential the
+          dashboard shows status but cannot start scans or repairs.
+        '';
+      };
+    };
+
     auditLog = {
       enable = lib.mkEnableOption ''
         Persistent audit log of decision-log entries. When enabled, the
@@ -254,11 +264,6 @@ in
       mergedConfig = cfg.config // locationAttr // auditLogAttr;
       configFile = yaml.generate "mqtt-controller.json" mergedConfig;
 
-      # `--verbose` is a clap global flag, so it must precede the subcommand.
-      # HA-aware z2m renames can take longer than the CLI's interactive
-      # default; avoid treating a slow successful rename as a failed reconcile.
-      provisionRequestTimeoutSeconds = 15;
-
       commonArgs = lib.concatStringsSep " " [
         "--config ${configFile}"
         "--mqtt-host ${cfg.mqtt.host}"
@@ -274,100 +279,32 @@ in
         cfg.web.port
       ];
 
-      # Provisioner: re-runs whenever the rendered JSON changes (restartTriggers).
-      systemd.services.mqtt-controller-provision = {
-        description = "Apply declarative zigbee2mqtt groups + scenes from Nix config";
-        wantedBy = [ "multi-user.target" ];
-        # After=zwave-js-ui orders us behind the unit when it exists; the
-        # driver can still report "not connected" once the unit is up, so
-        # the binary treats Z-Wave reconcile as best-effort.
-        after = [
-          "zigbee2mqtt.service"
-          "mosquitto.service"
-          "zwave-js-ui.service"
-          "network-online.target"
-        ];
-        wants = [
-          "zigbee2mqtt.service"
-          "mosquitto.service"
-          "network-online.target"
-        ];
-        restartTriggers = [ configFile ];
-        before = [ "mqtt-controller.service" ];
-        script =
-          let
-            z2mPort = config.smind.services.zigbee2mqtt.port;
-            z2mWsUrl = "ws://localhost:${toString z2mPort}/api";
-          in
-          ''
-            exec ${cfg.package}/bin/mqtt-controller --verbose provision ${commonArgs} \
-              --z2m-ws-url ${z2mWsUrl} \
-              --timeout ${toString provisionRequestTimeoutSeconds}
-          '';
-        unitConfig = {
-          # Re-queues a daemon start job once the provisioner succeeds,
-          # covering the case where provision only succeeds on a later retry.
-          Upholds = "mqtt-controller.service";
-        };
-        serviceConfig = {
-          Type = "oneshot";
-          RemainAfterExit = true;
-          LoadCredential = "mqtt-password:${cfg.mqtt.passwordFile}";
-          Restart = "on-failure";
-          RestartSec = 5;
-          DynamicUser = true;
-        };
-      };
+      services.zigbee2mqtt.package = lib.mkIf cfg.provisioning.sceneReadback (
+        assert lib.assertMsg (pkgs.zigbee2mqtt.version == "2.14.3")
+          "mqtt-controller: the scene readback patch is verified against Zigbee2MQTT 2.14.3";
+        pkgs.zigbee2mqtt.overrideAttrs (previous: {
+          patches = (previous.patches or [ ]) ++ [ ./zigbee2mqtt-scene-readback.patch ];
+        })
+      );
 
-      # Force provisioner: adds `--force-options` to rewrite every per-device
-      # option even when z2m reports it already applied. Escape hatch for
-      # devices whose reported state diverges from physical state (e.g. Sonoff
-      # `inching_control`, `overload_protection`). Not wanted by any target;
-      # run on demand: systemctl start mqtt-controller-force-provision.service
-      systemd.services.mqtt-controller-force-provision = {
-        description = "Force-rewrite zigbee2mqtt device options (bypasses state-cache dedup)";
-        after = [
-          "zigbee2mqtt.service"
-          "mosquitto.service"
-          "network-online.target"
-        ];
-        wants = [
-          "zigbee2mqtt.service"
-          "mosquitto.service"
-          "network-online.target"
-        ];
-        script =
-          let
-            z2mPort = config.smind.services.zigbee2mqtt.port;
-            z2mWsUrl = "ws://localhost:${toString z2mPort}/api";
-          in
-          ''
-            exec ${cfg.package}/bin/mqtt-controller --verbose provision ${commonArgs} \
-              --z2m-ws-url ${z2mWsUrl} \
-              --timeout ${toString provisionRequestTimeoutSeconds} \
-              --force-options
-          '';
-        serviceConfig = {
-          Type = "oneshot";
-          LoadCredential = "mqtt-password:${cfg.mqtt.passwordFile}";
-          DynamicUser = true;
-        };
-      };
+      assertions = [
+        {
+          assertion = cfg.provisioning.adminKeyFile == null || cfg.web.enable;
+          message = "mqtt-controller: provisioning.adminKeyFile requires web.enable";
+        }
+      ];
 
-      # Daemon. After= the oneshot so a successful provision runs first;
-      # Upholds= on the provisioner starts us if we came up earlier.
-      # Do not Requires= the oneshot: a Z-Wave getNodes blip (or any
-      # later provision failure) would otherwise take lighting down and
-      # start-limit would keep it down.
+      # Bridge provisioning is a background worker; a failure must not stop lighting.
       systemd.services.mqtt-controller = {
         description = "MQTT lighting runtime controller (replaces bento mqtt-automation)";
         wantedBy = [ "multi-user.target" ];
         after = [
-          "mqtt-controller-provision.service"
+          "zigbee2mqtt.service"
           "mosquitto.service"
           "network-online.target"
         ];
         wants = [
+          "zigbee2mqtt.service"
           "mosquitto.service"
           "network-online.target"
         ];
@@ -390,14 +327,16 @@ in
               --settings-db /var/lib/mqtt-controller/settings.db \
               --z2m-ws-url ${z2mWsUrl} \
               --zwave-ws-url ${zwaveWsUrl} \
-              --timezone ${cfg.timezone} \
+              --timezone ${cfg.timezone} --provision \
+              ${lib.optionalString (cfg.provisioning.adminKeyFile != null) ''--provision-admin-key-file "$CREDENTIALS_DIRECTORY/provision-admin"''} \
               ${lib.optionalString cfg.web.enable "--web-port ${toString cfg.web.port} --web-assets-dir ${cfg.package}/share/mqtt-controller/web --web-history-db /var/lib/mqtt-controller/heating-history.db"}
           '';
         serviceConfig = {
           Type = "simple";
           Restart = "always";
           RestartSec = 5;
-          LoadCredential = "mqtt-password:${cfg.mqtt.passwordFile}";
+          LoadCredential = [ "mqtt-password:${cfg.mqtt.passwordFile}" ] ++
+            lib.optional (cfg.provisioning.adminKeyFile != null) "provision-admin:${cfg.provisioning.adminKeyFile}";
           DynamicUser = true;
           # Audit log lives here; set unconditionally so toggling
           # `auditLog.enable` needs no service-config change.

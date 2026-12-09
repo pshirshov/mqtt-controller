@@ -15,8 +15,7 @@
 //! just with tokio primitives instead of threading.Event / Lock.
 
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as SyncMutex};
 use std::time::Duration;
 
 use rumqttc::{AsyncClient, EventLoop, QoS};
@@ -24,10 +23,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 use tokio::sync::{Mutex, Notify, oneshot};
+use tokio::task::JoinHandle;
 
 use crate::config::scenes::Scene;
 use crate::mqtt::MqttConfig;
 use crate::mqtt::codec::bridge;
+
+use super::scene_readback::{SceneDesired, SceneTargetKey};
+
+const REQUEST_PREFIX: &str = "zigbee2mqtt/bridge/request/";
+const SCENE_VIEW_REQUEST: &str = "zigbee2mqtt/bridge/request/device/scene/view";
+const SCENE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+pub(super) const SCENE_ADD_EPSILON: f64 = 1e-4;
 
 #[derive(Debug, Error)]
 pub enum Z2mClientError {
@@ -42,6 +49,9 @@ pub enum Z2mClientError {
 
     #[error("z2m rejected request to {topic}: {message}")]
     RequestRejected { topic: String, message: String },
+
+    #[error("scene operations require a dedicated MQTT connection")]
+    NotSceneConnection,
 
     #[error("payload encode failed: {0}")]
     Encode(#[from] serde_json::Error),
@@ -58,7 +68,6 @@ pub enum Z2mClientError {
 #[derive(Debug, Clone, Deserialize)]
 struct Z2mResponse {
     status: String,
-    #[allow(dead_code)]
     data: Option<Value>,
     error: Option<String>,
     transaction: Option<String>,
@@ -109,8 +118,7 @@ pub struct ExistingGroup {
 /// Shared state used by the spawned event-loop task to fan out messages
 /// to waiters.
 struct Shared {
-    /// Pending request waiters keyed by transaction id.
-    requests: Mutex<HashMap<String, oneshot::Sender<Z2mResponse>>>,
+    requests: SyncMutex<PendingRequests>,
 
     /// Latest payload received per topic, plus a Notify the event loop
     /// fires whenever the payload changes. Lets `fetch_retained` either
@@ -119,16 +127,25 @@ struct Shared {
     /// `Z2mClient` stored `_groups_payload` + `_groups_event`, but
     /// generalized to any topic instead of two hardcoded ones.
     topic_cache: Mutex<HashMap<String, TopicCacheEntry>>,
-
-    /// Rolling buffer of `bridge/logging` payloads with arrival stamps.
-    /// `/set` commands (scene_add) are fire-and-forget on the wire; z2m
-    /// reports their zigbee-level failures (coordinator BUSY/BUFFER_FULL)
-    /// only through this log stream, so verification scans it.
-    log_buffer: Mutex<Vec<(std::time::Instant, String)>>,
 }
 
-/// Cap for `Shared::log_buffer`; oldest entries are dropped beyond this.
-const LOG_BUFFER_CAP: usize = 1000;
+type ResponseKey = (String, String); // response topic, transaction
+type PendingRequests = HashMap<ResponseKey, oneshot::Sender<Z2mResponse>>;
+
+/// Removes the pending waiter even when a caller cancels an in-flight request.
+struct RequestRegistration<'a> {
+    requests: &'a SyncMutex<PendingRequests>,
+    key: ResponseKey,
+}
+
+impl Drop for RequestRegistration<'_> {
+    fn drop(&mut self) {
+        self.requests
+            .lock()
+            .expect("requests mutex")
+            .remove(&self.key);
+    }
+}
 
 #[derive(Default)]
 struct TopicCacheEntry {
@@ -140,8 +157,9 @@ struct TopicCacheEntry {
 pub struct Z2mClient {
     client: AsyncClient,
     shared: Arc<Shared>,
-    txn_counter: AtomicU64,
+    event_task: JoinHandle<()>,
     timeout: Duration,
+    scene_connection: bool,
 }
 
 impl Z2mClient {
@@ -157,13 +175,30 @@ impl Z2mClient {
     /// a subtle race against rumqttc's outgoing-request queue and made
     /// fetches time out against real mosquitto.
     pub async fn connect(config: MqttConfig, timeout: Duration) -> Result<Self, Z2mClientError> {
+        Self::connect_inner(config, timeout, false).await
+    }
+
+    /// Dedicated connection for bounded scene jobs. Never reconnect: a
+    /// queued scene mutation must not survive the connection on which the
+    /// read-before-write evidence was obtained.
+    pub async fn connect_scene(
+        config: MqttConfig,
+        timeout: Duration,
+    ) -> Result<Self, Z2mClientError> {
+        Self::connect_inner(config, timeout, true).await
+    }
+
+    async fn connect_inner(
+        config: MqttConfig,
+        timeout: Duration,
+        scene_connection: bool,
+    ) -> Result<Self, Z2mClientError> {
         // Sequential request/response usage; small inflight is fine.
         let (client, eventloop) = config.build_client(20, 100);
 
         let shared = Arc::new(Shared {
-            requests: Mutex::new(HashMap::new()),
+            requests: SyncMutex::new(HashMap::new()),
             topic_cache: Mutex::new(HashMap::new()),
-            log_buffer: Mutex::new(Vec::new()),
         });
         // Pre-create the topic cache entries so the fetch path always
         // finds an Arc<Notify> to wait on, even if the eventloop hasn't
@@ -184,11 +219,19 @@ impl Z2mClient {
         // first guarantees the queue gets drained as soon as we add to it.
         let connect_signal = Arc::new(tokio::sync::Notify::new());
         let connect_signal_for_loop = connect_signal.clone();
-        tokio::spawn(run_event_loop(
+        let event_task = tokio::spawn(run_event_loop(
             eventloop,
             shared_for_loop,
             connect_signal_for_loop,
+            scene_connection,
         ));
+        let connection = Self {
+            client,
+            shared,
+            event_task,
+            timeout,
+            scene_connection,
+        };
 
         // Wait for CONNACK before issuing subscribes — until then,
         // rumqttc holds back the outgoing queue.
@@ -200,65 +243,76 @@ impl Z2mClient {
         // Subscribe to all the bridge topics we care about. The broker
         // delivers any retained messages right after the SUBACK; the
         // eventloop's Publish handler drops them into `topic_cache`.
-        for topic in [bridge::GROUPS, bridge::DEVICES, bridge::LOGGING] {
+        for topic in [bridge::GROUPS, bridge::DEVICES] {
             tracing::debug!(topic, "z2m-client: subscribing");
-            client.subscribe(topic, QoS::AtLeastOnce).await?;
+            connection.client.subscribe(topic, QoS::AtLeastOnce).await?;
         }
-        client
+        connection
+            .client
             .subscribe(format!("{}#", bridge::RESPONSE_PREFIX), QoS::AtLeastOnce)
             .await?;
 
-        Ok(Self {
-            client,
-            shared,
-            txn_counter: AtomicU64::new(1),
-            timeout,
+        Ok(connection)
+    }
+
+    pub async fn shutdown(mut self) {
+        // The loop exits on Outgoing::Disconnect; the drop guard also
+        // covers a disconnected or stalled TCP stream and canceled jobs.
+        let _ = tokio::time::timeout(self.timeout, async {
+            if self.client.disconnect().await.is_ok() {
+                let _ = (&mut self.event_task).await;
+            }
         })
-    }
-
-    pub async fn shutdown(&self) {
-        let _ = self.client.disconnect().await;
-    }
-
-    fn next_txn(&self) -> String {
-        let n = self.txn_counter.fetch_add(1, Ordering::Relaxed);
-        format!("mqtt-controller-{n}")
+        .await;
     }
 
     /// Publish a `bridge/request/...` payload with a fresh transaction
     /// id and wait for the matching `bridge/response/...` reply.
     async fn request(&self, topic: &str, body: Value) -> Result<Z2mResponse, Z2mClientError> {
-        let txn = self.next_txn();
-        let mut body = body;
+        self.request_with_timeout(topic, body, self.timeout).await
+    }
+
+    async fn request_with_timeout(
+        &self,
+        topic: &str,
+        mut body: Value,
+        timeout: Duration,
+    ) -> Result<Z2mResponse, Z2mClientError> {
+        // IDs must not repeat across jobs/connections, including process restarts.
+        let txn = uuid::Uuid::new_v4().to_string();
+        let route = topic
+            .strip_prefix(REQUEST_PREFIX)
+            .expect("fixed bridge request topic");
+        let key = (format!("{}{route}", bridge::RESPONSE_PREFIX), txn.clone());
         body.as_object_mut()
             .expect("request body is always an object")
-            .insert("transaction".into(), Value::String(txn.clone()));
+            .insert("transaction".into(), Value::String(txn));
+        let payload = serde_json::to_vec(&body)?;
 
         let (tx, rx) = oneshot::channel();
-        self.shared.requests.lock().await.insert(txn.clone(), tx);
-
-        let payload = serde_json::to_vec(&body)?;
-        self.client
-            .publish(topic, QoS::AtLeastOnce, false, payload)
-            .await?;
-
-        let resp = match tokio::time::timeout(self.timeout, rx).await {
-            Ok(Ok(resp)) => resp,
-            Ok(Err(_)) => {
-                self.shared.requests.lock().await.remove(&txn);
-                return Err(Z2mClientError::RequestRejected {
-                    topic: topic.to_string(),
-                    message: "z2m client dropped the response channel".into(),
-                });
-            }
-            Err(_) => {
-                self.shared.requests.lock().await.remove(&txn);
-                return Err(Z2mClientError::RequestTimeout {
-                    topic: topic.to_string(),
-                    timeout: self.timeout,
-                });
-            }
+        self.shared
+            .requests
+            .lock()
+            .expect("requests mutex")
+            .insert(key.clone(), tx);
+        let _waiter = RequestRegistration {
+            requests: &self.shared.requests,
+            key,
         };
+        let resp = tokio::time::timeout(timeout, async {
+            self.client
+                .publish(topic, QoS::AtLeastOnce, false, payload)
+                .await?;
+            rx.await.map_err(|_| Z2mClientError::RequestRejected {
+                topic: topic.to_string(),
+                message: "z2m client dropped the response channel".into(),
+            })
+        })
+        .await
+        .map_err(|_| Z2mClientError::RequestTimeout {
+            topic: topic.to_string(),
+            timeout,
+        })??;
 
         if resp.status != "ok" {
             return Err(Z2mClientError::RequestRejected {
@@ -267,6 +321,61 @@ impl Z2mClient {
             });
         }
         Ok(resp)
+    }
+
+    pub(super) fn require_scene_connection(&self) -> Result<(), Z2mClientError> {
+        if self.scene_connection {
+            Ok(())
+        } else {
+            Err(Z2mClientError::NotSceneConnection)
+        }
+    }
+
+    pub(super) async fn probe_scene_view(&self) -> Result<(), Z2mClientError> {
+        self.require_scene_connection()?;
+        let probe = self
+            .request_with_timeout(
+                SCENE_VIEW_REQUEST,
+                serde_json::json!({"probe": true}),
+                self.timeout.min(SCENE_PROBE_TIMEOUT),
+            )
+            .await?;
+        if probe
+            .data
+            .and_then(|data| data.get("scene_view_version").and_then(Value::as_u64))
+            == Some(1)
+        {
+            Ok(())
+        } else {
+            Err(Z2mClientError::BadPayload {
+                topic: SCENE_VIEW_REQUEST.into(),
+                detail: "expected scene_view_version 1".into(),
+            })
+        }
+    }
+
+    pub(super) async fn view_scene(
+        &self,
+        target: &SceneTargetKey,
+        desired: &SceneDesired,
+    ) -> Result<Value, Z2mClientError> {
+        self.require_scene_connection()?;
+        self.request(
+            SCENE_VIEW_REQUEST,
+            serde_json::json!({
+                "id": target.ieee_address,
+                "endpoint": target.endpoint,
+                "group_id": target.group_id,
+                "scene_id": target.scene_id,
+                "desired": desired,
+            }),
+        )
+        .await?
+        .data
+        .ok_or_else(|| Z2mClientError::BadPayload {
+            topic: SCENE_VIEW_REQUEST.into(),
+            detail: "missing scene view data".into(),
+        })
     }
 
     /// Read the latest payload received on `topic`. If a payload is
@@ -284,68 +393,45 @@ impl Z2mClient {
         topic: &str,
         force_refresh: bool,
     ) -> Result<Vec<u8>, Z2mClientError> {
-        // Snapshot the cache entry — get a Notify clone to wait on,
-        // and check whether a payload is already there.
-        let (notify, cached_now) = {
+        let notify = {
             let mut guard = self.shared.topic_cache.lock().await;
-            let entry = guard
-                .entry(topic.to_string())
-                .or_insert_with(TopicCacheEntry::default);
-            let cached_now = if force_refresh {
-                entry.payload.take()
-            } else {
-                entry.payload.clone()
-            };
-            (entry.notify.clone(), cached_now)
-        };
-
-        if let Some(payload) = cached_now {
-            tracing::debug!(topic, bytes = payload.len(), "z2m-client: cache hit");
-            return Ok(payload);
-        }
-
-        // Set up the wait BEFORE we trigger the refresh. tokio::Notify
-        // stores up to one permit, so even if the broker delivers the
-        // retained message between this point and our await, we won't
-        // miss it.
-        let waiter = notify.notified();
-        tokio::pin!(waiter);
-
-        if force_refresh {
-            tracing::debug!(topic, "z2m-client: forcing refresh via unsubscribe+subscribe");
-            // Unsubscribe + subscribe forces mosquitto to re-deliver
-            // the retained message even if we were already subscribed.
-            let _ = self.client.unsubscribe(topic).await;
-            self.client.subscribe(topic, QoS::AtLeastOnce).await?;
-        }
-        tracing::debug!(topic, "z2m-client: waiting for delivery");
-
-        match tokio::time::timeout(self.timeout, waiter).await {
-            Ok(()) => {
-                // Notify fired — read the payload back out of the cache.
-                let guard = self.shared.topic_cache.lock().await;
-                if let Some(entry) = guard.get(topic)
-                    && let Some(payload) = &entry.payload
-                {
-                    tracing::debug!(
-                        topic,
-                        bytes = payload.len(),
-                        "z2m-client: delivery received"
-                    );
-                    return Ok(payload.clone());
-                }
-                // Notify fired but cache is empty — shouldn't happen, but
-                // surface it as a timeout so the retry loop kicks in.
-                Err(Z2mClientError::FetchTimeout {
-                    topic: topic.to_string(),
-                    timeout: self.timeout,
-                })
+            let entry = guard.entry(topic.to_string()).or_default();
+            if force_refresh {
+                entry.payload = None;
             }
-            Err(_) => Err(Z2mClientError::FetchTimeout {
-                topic: topic.to_string(),
-                timeout: self.timeout,
-            }),
-        }
+            entry.notify.clone()
+        };
+        tokio::time::timeout(self.timeout, async {
+            if force_refresh {
+                tracing::debug!(
+                    topic,
+                    "z2m-client: forcing refresh via unsubscribe+subscribe"
+                );
+                self.client.unsubscribe(topic).await?;
+                self.client.subscribe(topic, QoS::AtLeastOnce).await?;
+            }
+            loop {
+                // Register before reading the cache so a publish between
+                // the cache check and the await cannot strand this waiter.
+                let waiter = notify.notified();
+                if let Some(payload) = self
+                    .shared
+                    .topic_cache
+                    .lock()
+                    .await
+                    .get(topic)
+                    .and_then(|entry| entry.payload.clone())
+                {
+                    return Ok(payload);
+                }
+                waiter.await;
+            }
+        })
+        .await
+        .map_err(|_| Z2mClientError::FetchTimeout {
+            topic: topic.into(),
+            timeout: self.timeout,
+        })?
     }
 
     /// Read the current group inventory. Uses the cached payload if
@@ -449,7 +535,11 @@ impl Z2mClient {
         Ok(())
     }
 
-    pub async fn remove_group(&self, friendly_name: &str, force: bool) -> Result<(), Z2mClientError> {
+    pub async fn remove_group(
+        &self,
+        friendly_name: &str,
+        force: bool,
+    ) -> Result<(), Z2mClientError> {
         self.request(
             "zigbee2mqtt/bridge/request/group/remove",
             serde_json::json!({
@@ -497,47 +587,25 @@ impl Z2mClient {
         Ok(())
     }
 
-    /// Issue a `scene_add` to the given group's `/set` topic. Same epsilon
-    /// trick as the python version: we add 1e-4 to the transition so
-    /// `Number.isInteger` returns false on the JS side and z2m routes to
-    /// `enhancedAdd` (the only path Hue bulbs honour).
-    pub async fn add_scene(&self, group: &str, scene: &Scene) -> Result<(), Z2mClientError> {
-        let payload = SceneAddPayload::from(scene);
-        let body = serde_json::json!({ "scene_add": payload });
-        let topic = format!("zigbee2mqtt/{group}/set");
-        self.client
-            .publish(&topic, QoS::AtLeastOnce, false, serde_json::to_vec(&body)?)
-            .await?;
-        Ok(())
-    }
-
-    /// Scan `bridge/logging` lines received after `since` for a failed
-    /// `scene_add` on `group`. z2m reports these as error-level messages of
-    /// the shape `Publish 'set' 'scene_add' to '<group>' failed: ...` —
-    /// e.g. coordinator send rejections (ember `status=BUSY`, zstack
-    /// `BUFFER_FULL`) that a plain `/set` publish can never surface.
-    pub async fn scene_add_errors_since(
+    /// Queue the single approved unicast. QoS 0 avoids broker retransmits
+    /// of the destructive remove/add converter, and a scene connection
+    /// never retries queued messages after reconnect. Delivery is uncertain
+    /// until a later physical read matches the intended scene.
+    pub(super) fn add_targeted_scene(
         &self,
-        since: std::time::Instant,
-        group: &str,
-    ) -> Vec<String> {
-        let needle_op = "'scene_add'";
-        let needle_group = format!("'{group}' failed");
-        let guard = self.shared.log_buffer.lock().await;
-        guard
-            .iter()
-            .filter(|(t, _)| *t >= since)
-            .filter_map(|(_, raw)| {
-                let msg = serde_json::from_str::<Value>(raw)
-                    .ok()
-                    .and_then(|v| {
-                        let level_err = v.get("level").and_then(Value::as_str) == Some("error");
-                        let m = v.get("message").and_then(Value::as_str).map(str::to_owned);
-                        if level_err { m } else { None }
-                    })?;
-                (msg.contains(needle_op) && msg.contains(&needle_group)).then_some(msg)
-            })
-            .collect()
+        target: &SceneTargetKey,
+        scene: &Scene,
+    ) -> Result<(), Z2mClientError> {
+        self.require_scene_connection()?;
+        let payload = SceneAddPayload::new(target.group_id, scene);
+        let body = serde_json::json!({ "scene_add": payload });
+        let topic = format!(
+            "zigbee2mqtt/{}/{}/set",
+            target.ieee_address, target.endpoint
+        );
+        self.client
+            .try_publish(&topic, QoS::AtMostOnce, false, serde_json::to_vec(&body)?)?;
+        Ok(())
     }
 
     /// Set device-level configuration via `bridge/request/device/options`.
@@ -583,6 +651,7 @@ impl Z2mClient {
 struct SceneAddPayload {
     #[serde(rename = "ID")]
     id: u8,
+    group_id: u8,
     name: String,
     transition: f64,
     state: String,
@@ -592,12 +661,13 @@ struct SceneAddPayload {
     color_temp: Option<u16>,
 }
 
-impl From<&Scene> for SceneAddPayload {
-    fn from(s: &Scene) -> Self {
+impl SceneAddPayload {
+    fn new(group_id: u8, s: &Scene) -> Self {
         Self {
             id: s.id,
+            group_id,
             name: s.name.clone(),
-            transition: s.transition + 1e-4,
+            transition: s.transition + SCENE_ADD_EPSILON,
             state: s.state.clone(),
             brightness: s.brightness,
             color_temp: s.color_temp,
@@ -609,6 +679,7 @@ async fn run_event_loop(
     mut eventloop: EventLoop,
     shared: Arc<Shared>,
     connect_signal: Arc<tokio::sync::Notify>,
+    scene_connection: bool,
 ) {
     let mut signaled = false;
     loop {
@@ -628,26 +699,18 @@ async fn run_event_loop(
                     "z2m-client: received publish"
                 );
                 if topic.starts_with(bridge::RESPONSE_PREFIX) {
-                    if let Ok(resp) = serde_json::from_slice::<Z2mResponse>(&p.payload) {
-                        if let Some(txn) = &resp.transaction {
-                            let waiter = {
-                                let mut guard = shared.requests.lock().await;
-                                guard.remove(txn)
-                            };
-                            if let Some(tx) = waiter {
-                                let _ = tx.send(resp);
-                            }
+                    if !p.retain
+                        && let Ok(resp) = serde_json::from_slice::<Z2mResponse>(&p.payload)
+                        && let Some(txn) = &resp.transaction
+                    {
+                        let waiter = shared
+                            .requests
+                            .lock()
+                            .expect("requests mutex")
+                            .remove(&(topic, txn.clone()));
+                        if let Some(tx) = waiter {
+                            let _ = tx.send(resp);
                         }
-                    }
-                    continue;
-                }
-                if topic == bridge::LOGGING {
-                    let line = String::from_utf8_lossy(&p.payload).into_owned();
-                    let mut guard = shared.log_buffer.lock().await;
-                    guard.push((std::time::Instant::now(), line));
-                    if guard.len() > LOG_BUFFER_CAP {
-                        let excess = guard.len() - LOG_BUFFER_CAP;
-                        guard.drain(..excess);
                     }
                     continue;
                 }
@@ -664,11 +727,23 @@ async fn run_event_loop(
                 };
                 notify.notify_waiters();
             }
+            Ok(rumqttc::Event::Outgoing(rumqttc::Outgoing::Disconnect)) => return,
             Ok(_) => {}
+            Err(e) if scene_connection => {
+                tracing::debug!(error = ?e, "closing disconnected scene job MQTT loop");
+                shared.requests.lock().expect("requests mutex").clear();
+                return;
+            }
             Err(e) => {
                 tracing::warn!(error = ?e, "z2m client event loop error; retrying after 1s");
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         }
+    }
+}
+
+impl Drop for Z2mClient {
+    fn drop(&mut self) {
+        self.event_task.abort();
     }
 }

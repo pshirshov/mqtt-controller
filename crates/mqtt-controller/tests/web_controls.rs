@@ -102,6 +102,7 @@ async fn websocket_controls_reach_mqtt_and_reject_unknown_entities() {
         directory.path().into(),
         None,
         history,
+        None,
     )
     .await
     .unwrap();
@@ -333,6 +334,7 @@ async fn lost_broadcasts_close_the_connection_to_require_a_fresh_snapshot() {
         directory.path().into(),
         None,
         history,
+        None,
     )
     .await
     .unwrap();
@@ -381,6 +383,7 @@ async fn heartbeats_are_not_blocked_by_a_pending_controller_command() {
         directory.path().into(),
         None,
         history,
+        None,
     )
     .await
     .unwrap();

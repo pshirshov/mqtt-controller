@@ -1,6 +1,5 @@
-//! Provisioning subcommand. Reconciles z2m groups, members, scenes, and
-//! per-device options against the JSON config — same five-phase shape
-//! as `pkg/hue-setup/hue_setup.py`, just in Rust.
+//! Reconcile bridge configuration against the desired JSON config, and
+//! read back stored scenes before authorizing a targeted repair.
 //!
 //! Phases (in order):
 //!
@@ -19,13 +18,7 @@
 //!      the config. Then create missing groups. Then reconcile member
 //!      sets (additive by default; --prune removes extras).
 //!
-//!   3. **Scenes.** For each room, re-issue `scene_add` for every declared
-//!      scene on every run. z2m's `bridge/groups` only reports a scene's
-//!      `id` + `name`, not its brightness/color_temp/state/transition —
-//!      drift in those fields would be invisible to a dedup check, so we
-//!      just republish them all.
-//!
-//!   4. **Devices.** Per-device options writes (motion sensor sensitivity,
+//!   3. **Devices.** Per-device options writes (motion sensor sensitivity,
 //!      led indication, occupancy timeout). Each option is dedup-checked
 //!      against the device's retained state before writing — re-runs are
 //!      no-ops once everything is in sync.
@@ -33,18 +26,16 @@
 //! All phases share the same [`Z2mClient`] for MQTT request/response
 //! correlation via transaction ids; that piece lives in [`client`].
 //!
-//! Provisioning is intentionally separate from the daemon's runtime MQTT
-//! loop. The two never share an MQTT connection — provisioning runs as a
-//! systemd `oneShot` before the daemon starts. Conceptually they're two
-//! separate programs that happen to live in one binary for deployment
-//! convenience.
+//! The daemon's provisioning worker uses a separate MQTT connection so it
+//! can wait for bridge responses without blocking normal automations.
 
 pub mod client;
 mod descriptions;
 mod devices;
 mod groups;
 mod names;
-mod scenes;
+pub mod scene_readback;
+pub mod worker;
 pub mod zwave;
 
 use crate::mqtt::z2m_api;
@@ -132,7 +123,8 @@ impl std::ops::AddAssign for ReconcileSummary {
     }
 }
 
-/// Run the full reconciliation. Same flow as the Python `reconcile()`.
+/// Reconcile names, descriptions, groups, members, and options. Scene writes
+/// require a separate reviewed comparison against the bulbs' own scene tables.
 pub async fn reconcile(
     config: &Config,
     mqtt: MqttConfig,
@@ -197,24 +189,9 @@ pub async fn reconcile(
         || client.fetch_groups(),
     )
     .await?;
-    let (group_summary, state_changed) =
+    let (group_summary, _) =
         groups::reconcile_groups(&client, config, existing_groups, &options).await?;
     summary += group_summary;
-
-    // Re-fetch groups for the scene phase. After a mutation we need
-    // fresh delivery (the cache still holds the pre-mutation copy);
-    // otherwise the cached payload is fine.
-    let existing_groups_for_scenes = if state_changed && !options.dry_run {
-        tokio::time::sleep(options.settle).await;
-        client.fetch_groups_fresh().await?
-    } else {
-        client.fetch_groups().await?
-    };
-
-    // Phase 3: scenes.
-    let scene_summary =
-        scenes::reconcile_scenes(&client, config, &existing_groups_for_scenes, &options).await?;
-    summary += scene_summary;
 
     // Bulk-fetch all device state via z2m's WebSocket API before the
     // per-device options phase so we can dedup without N sequential

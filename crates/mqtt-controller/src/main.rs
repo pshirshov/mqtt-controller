@@ -1,8 +1,7 @@
 //! `mqtt-controller` binary entry point. Two subcommands:
 //!
-//!   * `provision` — one-shot reconciler. Replaces `hue-setup`.
-//!   * `daemon`    — long-running runtime controller. Replaces the bento
-//!                   `mqtt-automation` systemd service.
+//!   * `provision` — one-shot non-scene recovery.
+//!   * `daemon`    — live automation and background provisioning.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -44,8 +43,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Reconcile z2m groups, members, scenes, and per-device options
-    /// against the JSON config. One-shot. Replaces `hue-setup`.
+    /// One-shot recovery for names, groups, members, and options only.
+    /// Stop the daemon before using this recovery command.
     Provision(ProvisionArgs),
 
     /// Long-running runtime controller. Subscribes to button/motion/group
@@ -159,6 +158,14 @@ struct DaemonArgs {
     /// Persistent runtime settings, loaded even when the dashboard is disabled.
     #[arg(long)]
     settings_db: PathBuf,
+
+    /// Reconcile non-scene settings and scan scenes in the background on startup.
+    #[arg(long)]
+    provision: bool,
+
+    /// Separate secret for dashboard provisioning jobs; omit for status-only access.
+    #[arg(long, requires_all = ["provision", "web_port"])]
+    provision_admin_key_file: Option<PathBuf>,
 }
 
 /// Initialize the tracing subscriber.
@@ -277,6 +284,18 @@ async fn run_daemon(args: DaemonArgs) -> Result<()> {
     let settings = mqtt_controller::settings::SqliteSettings::open(&args.settings_db).await
         .with_context(|| format!("opening runtime settings {}", args.settings_db.display()))?;
 
+    let (provisioning, provision_task) = if args.provision {
+        let mut provision_mqtt = mqtt.clone();
+        provision_mqtt.client_id.push_str("-provision");
+        let options = ProvisionOptions { timeout: Duration::from_secs(15), ..ProvisionOptions::default() };
+        let (handle, task) = mqtt_controller::provision::worker::ProvisioningHandle::spawn(
+            Arc::new(config.clone()), provision_mqtt, args.z2m_ws_url.clone(), options,
+        );
+        (Some(handle), Some(task))
+    } else {
+        (None, None)
+    };
+
     let web = if let Some(port) = args.web_port {
         let assets_dir = args
             .web_assets_dir
@@ -325,6 +344,24 @@ async fn run_daemon(args: DaemonArgs) -> Result<()> {
             None => (None, None),
         };
 
+        let provisioning = provisioning.map(|handle| {
+            use mqtt_controller::web::provisioning::ProvisioningWeb;
+            let configured = (|| {
+                let key = args.provision_admin_key_file.as_ref().map(|path| {
+                    std::fs::read_to_string(path)
+                        .context("reading provisioning admin credential")
+                        .map(|value| value.trim().to_owned())
+                }).transpose()?;
+                ProvisioningWeb::new(handle.clone(), key)
+            })();
+            match configured {
+                Ok(web) => web,
+                Err(error) => {
+                    tracing::error!(%error, "disabling administrative provisioning requests");
+                    ProvisioningWeb::new(handle, None).expect("no key requires no validation")
+                }
+            }
+        });
         let addr = std::net::SocketAddr::from(([0, 0, 0, 0], port));
         let (_bound_addr, _server_handle) =
             mqtt_controller::web::bind_and_start_web_server(
@@ -334,6 +371,7 @@ async fn run_daemon(args: DaemonArgs) -> Result<()> {
                 assets_dir,
                 audit_db,
                 history,
+                provisioning,
             )
             .await
             .with_context(|| format!("binding web server on {addr}"))?;
@@ -347,7 +385,7 @@ async fn run_daemon(args: DaemonArgs) -> Result<()> {
         None
     };
 
-    mqtt_controller::daemon::run(
+    let outcome = mqtt_controller::daemon::run(
         config,
         mqtt,
         Some(args.z2m_ws_url),
@@ -356,7 +394,11 @@ async fn run_daemon(args: DaemonArgs) -> Result<()> {
         web,
         settings,
     )
-    .await
+    .await;
+    if let Some(task) = provision_task {
+        task.abort();
+    }
+    outcome
 }
 
 fn resolve_timezone(explicit: Option<&str>) -> Result<chrono_tz::Tz> {

@@ -26,8 +26,8 @@
 //! }
 //! ```
 //!
-//! The `scenes` list is consumed by provisioning (one `scene_add` per
-//! entry). The `slots` map drives the runtime cycle: at button press time,
+//! The `scenes` list is the desired configuration for per-bulb readback and
+//! repair. The `slots` map drives the runtime cycle: at button press time,
 //! the controller picks the slot whose time range contains "now", then
 //! cycles through that slot's `scene_ids` in order.
 
@@ -83,7 +83,7 @@ pub struct Scene {
     /// Scene transition duration in seconds. The provisioner adds an
     /// epsilon to force `Number.isInteger` to return false on the JS
     /// side, which steers z2m's converter into the `enhancedAdd` path
-    /// that Hue bulbs actually honour. See `provision::scenes`.
+    /// that Hue bulbs actually honour. See `provision::scene_readback`.
     #[serde(default)]
     pub transition: f64,
 }

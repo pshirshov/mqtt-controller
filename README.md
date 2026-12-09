@@ -20,5 +20,5 @@ nix build
 cargo test -p mqtt-controller -p mqtt-controller-wire --locked
 ```
 
-Frontend and motion-rule details are documented in [docs/frontend.md](docs/frontend.md)
-and [docs/motion.md](docs/motion.md).
+See [provisioning](docs/provisioning.md), [frontend](docs/frontend.md), and
+[motion rules](docs/motion.md) for configuration and operation.

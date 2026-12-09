@@ -40,6 +40,7 @@ use turso::Database;
 
 use mqtt_controller_wire::{ClientMessage, ControlCommand, FullStateSnapshot, ServerMessage, TopologyInfo};
 use super::history::{HeatingHistory, HISTORY_WINDOW_MS, estimate_energy};
+use super::provisioning::{self, ProvisioningWeb};
 
 use crate::audit::AuditWriterHandle;
 
@@ -108,6 +109,7 @@ pub async fn bind_and_start_web_server(
     assets_dir: PathBuf,
     audit_db: Option<Database>,
     history: HeatingHistory,
+    provisioning: Option<ProvisioningWeb>,
 ) -> anyhow::Result<(SocketAddr, tokio::task::JoinHandle<anyhow::Result<()>>)> {
     let state = Arc::new(AppState {
         ws_cmd_tx,
@@ -118,9 +120,12 @@ pub async fn bind_and_start_web_server(
 
     let app = Router::new()
         .route("/ws", get(ws_handler))
-        .fallback_service(ServeDir::new(assets_dir))
-        .layer(middleware::from_fn(cache_control))
         .with_state(state);
+    let app = match provisioning {
+        Some(web) => app.merge(provisioning::router(web)),
+        None => app,
+    }.fallback_service(ServeDir::new(assets_dir))
+        .layer(middleware::from_fn(cache_control));
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let bound_addr = listener.local_addr()?;
