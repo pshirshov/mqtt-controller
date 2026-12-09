@@ -1,0 +1,547 @@
+diff --git a/lib/extension/bridge.ts b/lib/extension/bridge.ts
+index 8feb0e0..0670ff5 100644
+--- a/lib/extension/bridge.ts
++++ b/lib/extension/bridge.ts
+@@ -13,6 +13,7 @@ import type {Zigbee2MQTTAPI, Zigbee2MQTTDevice, Zigbee2MQTTResponse, Zigbee2MQTT
+ import data from "../util/data";
+ import logger from "../util/logger";
+ import {objectAssignDeep} from "../util/objectAssignDeep";
++import {parseSceneViewRequest, readSceneView} from "../util/sceneView";
+ import * as settings from "../util/settings";
+ import {stringify} from "../util/stringify";
+ import utils, {assertString, DEFAULT_BIND_GROUP_ID} from "../util/utils";
+@@ -32,6 +33,7 @@ export default class Bridge extends Extension {
+     private logTransport!: winston.transport;
+     private requestLookup: {[key: string]: (message: KeyValue | string) => Promise<Zigbee2MQTTResponse<Zigbee2MQTTResponseEndpoints>>} = {
+         "device/options": this.deviceOptions,
++        "device/scene/view": this.deviceSceneView,
+         /** @deprecated 3.0 */
+         "device/configure_reporting": this.deviceReportingConfigure,
+         "device/reporting/configure": this.deviceReportingConfigure,
+@@ -230,6 +232,21 @@ export default class Bridge extends Extension {
+      * Requests
+      */
+ 
++    @bind async deviceSceneView(message: KeyValue | string): Promise<Zigbee2MQTTResponse<"bridge/response/device/scene/view">> {
++        const request = parseSceneViewRequest(message);
++        if (!request) {
++            const response = {status: "error", data: {}, error: "Invalid scene view request"} as const;
++            return message && typeof message === "object" && typeof message.transaction === "string"
++                ? {...response, transaction: message.transaction}
++                : response;
++        }
++        if ("probe" in request) {
++            return utils.getResponse(request, {scene_view_version: 1});
++        }
++        const device = this.zigbee.getDeviceByIeeeAddr(request.id.toLowerCase());
++        return utils.getResponse(request, await readSceneView(request, device));
++    }
++
+     @bind async deviceOptions(message: KeyValue | string): Promise<Zigbee2MQTTResponse<"bridge/response/device/options">> {
+         return await this.changeEntityOptions("device", message);
+     }
+diff --git a/lib/types/api.ts b/lib/types/api.ts
+index 261e032..4985c75 100644
+--- a/lib/types/api.ts
++++ b/lib/types/api.ts
+@@ -59,6 +59,25 @@ export type OnboardData = OnboardInitData | OnboardDoneData | OnboardFailureData
+ 
+ export type OnboardSubmitResponse = {success: true; frontendUrl: string | null} | {success: false; error: string};
+ 
++type SceneViewIdentity = {id: string; endpoint: number; group_id: number; scene_id: number};
++
++type SceneViewDesired = {state: "ON" | "OFF"; brightness?: number; color_temp?: number; transition_ds: number};
++
++export type SceneViewState = {
++    transition_ds: number;
++    state?: "ON" | "OFF";
++    brightness?: number;
++    /** Raw unsigned 16-bit Zigbee scene coordinates, not normalized fractions. */
++    color_xy?: [number, number];
++};
++
++export type SceneViewResult = SceneViewIdentity &
++    (
++        | {result: "found"; observed: SceneViewState; expected: SceneViewState}
++        | {result: "missing"; expected: SceneViewState}
++        | {result: "unsupported" | "unavailable"; reason: string}
++    );
++
+ export type Zigbee2MQTTDeviceOptions = {
+     disabled?: boolean;
+     retention?: number;
+@@ -758,6 +777,10 @@ export interface Zigbee2MQTTAPI {
+         source: string;
+     };
+ 
++    "bridge/request/device/scene/view": (SceneViewIdentity & {desired: SceneViewDesired; transaction: string}) | {probe: true; transaction: string};
++
++    "bridge/response/device/scene/view": SceneViewResult | {scene_view_version: 1};
++
+     "bridge/request/device/options": {
+         id: string;
+         options: Record<string, unknown>;
+@@ -1020,6 +1043,7 @@ export type Zigbee2MQTTRequestEndpoints =
+     | "bridge/request/device/ota_update/unschedule"
+     | "bridge/request/device/interview"
+     | "bridge/request/device/generate_external_definition"
++    | "bridge/request/device/scene/view"
+     | "bridge/request/device/options"
+     | "bridge/request/device/rename"
+     | "bridge/request/device/reporting/configure"
+@@ -1069,6 +1093,7 @@ export type Zigbee2MQTTResponseEndpoints =
+     | "bridge/response/device/ota_update/unschedule"
+     | "bridge/response/device/interview"
+     | "bridge/response/device/generate_external_definition"
++    | "bridge/response/device/scene/view"
+     | "bridge/response/device/options"
+     | "bridge/response/device/rename"
+     | "bridge/response/device/reporting/configure"
+diff --git a/lib/util/sceneView.ts b/lib/util/sceneView.ts
+new file mode 100644
+index 0000000..12b78f5
+--- /dev/null
++++ b/lib/util/sceneView.ts
+@@ -0,0 +1,191 @@
++import {Zcl} from "zigbee-herdsman";
++import {ColorXY} from "zigbee-herdsman-converters/lib/color";
++import {clampColorTemp, findColorTempRange} from "zigbee-herdsman-converters/lib/light";
++import type {SceneViewResult, SceneViewState, Zigbee2MQTTAPI} from "../types/api";
++
++type SceneViewRequest = Zigbee2MQTTAPI["bridge/request/device/scene/view"];
++type SceneReadRequest = Exclude<SceneViewRequest, {probe: true}>;
++
++type ViewReply =
++    | {result: "found"; observed: SceneViewState}
++    | {result: "missing"}
++    | {result: "unsupported" | "unavailable"; reason: string; tryStandard?: boolean};
++
++const MAX_UINT16 = 0xffff;
++const RADIO_TIMEOUT_MS = 1500;
++const ATTEMPT_DEADLINE_MS = 2000;
++const TIMEOUT = Symbol("scene view timeout");
++
++function isRecord(value: unknown): value is Record<string, unknown> {
++    return typeof value === "object" && value !== null && !Array.isArray(value);
++}
++
++function integerIn(value: unknown, min: number, max: number): value is number {
++    return typeof value === "number" && Number.isInteger(value) && value >= min && value <= max;
++}
++
++export function parseSceneViewRequest(message: unknown): SceneViewRequest | undefined {
++    if (!isRecord(message) || typeof message.transaction !== "string") return;
++    if (message.probe === true) return {probe: true, transaction: message.transaction};
++
++    const {id, endpoint, group_id, scene_id, desired, transaction} = message;
++    if (
++        typeof id !== "string" ||
++        !/^0x[0-9a-f]{16}$/i.test(id) ||
++        !integerIn(endpoint, 1, 240) ||
++        !integerIn(group_id, 0, 0xfff7) ||
++        !integerIn(scene_id, 0, 0xff) ||
++        (group_id === 0 && scene_id === 0) ||
++        !isRecord(desired)
++    ) {
++        return;
++    }
++    const {state, brightness, color_temp, transition_ds} = desired;
++    if (
++        (state !== "ON" && state !== "OFF") ||
++        (brightness !== undefined && !integerIn(brightness, 0, 254)) ||
++        (color_temp !== undefined && !integerIn(color_temp, 1, 0xfffe)) ||
++        !integerIn(transition_ds, 0, MAX_UINT16)
++    ) {
++        return;
++    }
++    return {id, endpoint, group_id, scene_id, desired: {state, brightness, color_temp, transition_ds}, transaction};
++}
++
++function expectedScene(endpoint: zh.Endpoint, desired: SceneReadRequest["desired"]): SceneViewState {
++    const expected: SceneViewState = {transition_ds: desired.transition_ds, state: desired.state};
++    if (desired.brightness !== undefined) expected.brightness = desired.brightness;
++    if (desired.color_temp !== undefined) {
++        // Match ZHC's stock scene_add for a single endpoint, not for a group.
++        const [min, max] = findColorTempRange(endpoint);
++        const {x, y} = ColorXY.fromMireds(clampColorTemp(desired.color_temp, min, max));
++        // Equivalent to ZHC's mapNumberRange(component, 0, 1, 0, 65535) with default precision 0.
++        expected.color_xy = [Math.round(x * MAX_UINT16), Math.round(y * MAX_UINT16)];
++    }
++    return expected;
++}
++
++function observedScene(payload: Record<string, unknown>, enhanced: boolean): SceneViewState | undefined {
++    const {transtime, extensionfieldsets} = payload;
++    if (!integerIn(transtime, 0, MAX_UINT16) || !Array.isArray(extensionfieldsets)) return;
++    const transitionDs = enhanced ? transtime : transtime * 10;
++    if (!integerIn(transitionDs, 0, MAX_UINT16)) return;
++    const observed: SceneViewState = {transition_ds: transitionDs};
++    const seen = new Set<number>();
++    for (const field of extensionfieldsets) {
++        if (!isRecord(field) || !integerIn(field.clstId, 0, MAX_UINT16)) return;
++        const {clstId, len, extField} = field;
++        if (clstId !== 6 && clstId !== 8 && clstId !== 768) continue;
++        if (seen.has(clstId) || !Array.isArray(extField)) return;
++        seen.add(clstId);
++        if (len === 0 && extField.length === 0) continue;
++
++        const [first, second] = extField as unknown[];
++        if (clstId === 6) {
++            if (len !== 1 || extField.length !== 1 || (first !== 0 && first !== 1)) return;
++            observed.state = first === 1 ? "ON" : "OFF";
++        } else if (clstId === 8) {
++            if (len !== 1 || extField.length !== 1 || !integerIn(first, 0, 254)) return;
++            observed.brightness = first;
++        } else {
++            // XY can be followed by enhanced hue/saturation/loop fields.
++            const colorFieldLengths = [0, 2, 4, 6, 7, 8, 9, 11, 13];
++            if (len !== colorFieldLengths[extField.length] || !integerIn(first, 0, MAX_UINT16) || !integerIn(second, 0, MAX_UINT16)) return;
++            observed.color_xy = [first, second];
++        }
++    }
++    return observed;
++}
++
++function classifyStatus(status: number): ViewReply {
++    if (status === Zcl.Status.UNSUPPORTED_CLUSTER) return {result: "unsupported", reason: "Scenes cluster unsupported"};
++    if (
++        status === Zcl.Status.UNSUP_COMMAND ||
++        status === Zcl.Status.UNSUP_GENERAL_COMMAND ||
++        status === Zcl.Status.UNSUP_MANUF_CLUSTER_COMMAND ||
++        status === Zcl.Status.UNSUP_MANUF_GENERAL_COMMAND
++    ) {
++        return {result: "unsupported", reason: "Scene View command unsupported", tryStandard: true};
++    }
++    return {result: "unavailable", reason: `Scene View returned ZCL status 0x${status.toString(16)}`};
++}
++
++async function viewOnce(endpoint: zh.Endpoint, groupid: number, sceneid: number, enhanced: boolean): Promise<ViewReply> {
++    const name = enhanced ? "enhancedView" : "view";
++    const command = Zcl.Clusters.genScenes.commands[name];
++    let timer: ReturnType<typeof setTimeout> | undefined;
++    let response: Zcl.Frame | typeof TIMEOUT | undefined;
++    try {
++        response = await Promise.race([
++            endpoint.zclCommand(
++                "genScenes",
++                name,
++                {groupid, sceneid},
++                {timeout: RADIO_TIMEOUT_MS, disableDefaultResponse: false, disableRecovery: true, sendPolicy: "immediate"},
++                undefined,
++                false,
++                Zcl.FrameType.SPECIFIC,
++            ),
++            // Adapter timeouts may exclude time spent in the adapter queue.
++            new Promise<typeof TIMEOUT>((resolve) => {
++                timer = setTimeout(() => resolve(TIMEOUT), ATTEMPT_DEADLINE_MS);
++            }),
++        ]);
++    } catch (error) {
++        // With checkStatus=false, INVALID_FIELD here is the typed Herdsman payload decoding error, not a radio status.
++        if (error instanceof Zcl.StatusError && error.code === Zcl.Status.INVALID_FIELD) {
++            return {result: "unavailable", reason: "Invalid Scene View response"};
++        }
++        // Some Herdsman errors are untyped; never infer a ZCL status from exception text.
++        return {result: "unavailable", reason: "Scene View transport or ZCL frame decoding failed"};
++    } finally {
++        clearTimeout(timer);
++    }
++    if (response === TIMEOUT) return {result: "unavailable", reason: "Scene View deadline exceeded"};
++    if (!response) return {result: "unavailable", reason: "No Scene View response"};
++
++    const {header, payload} = response;
++    const malformed = {result: "unavailable", reason: "Invalid Scene View response"} as const;
++    if (response.cluster.ID !== Zcl.Clusters.genScenes.ID || header.frameControl.direction !== Zcl.Direction.SERVER_TO_CLIENT || !isRecord(payload)) {
++        return malformed;
++    }
++    if (header.isGlobal && header.commandIdentifier === Zcl.Foundation.defaultRsp.ID) {
++        if (payload.cmdId !== command.ID || !integerIn(payload.statusCode, 0, 0xff)) return malformed;
++        // A Default Response has no group/scene identity; never use it to authorize repair as missing.
++        return classifyStatus(payload.statusCode);
++    }
++    if (
++        !header.isSpecific ||
++        header.commandIdentifier !== command.response ||
++        payload.groupid !== groupid ||
++        payload.sceneid !== sceneid ||
++        !integerIn(payload.status, 0, 0xff)
++    ) {
++        return malformed;
++    }
++    if (payload.status === Zcl.Status.NOT_FOUND) return {result: "missing"};
++    if (payload.status !== Zcl.Status.SUCCESS) return classifyStatus(payload.status);
++    const observed = observedScene(payload, enhanced);
++    return observed ? {result: "found", observed} : malformed;
++}
++
++export async function readSceneView(request: SceneReadRequest, device: zh.Device | undefined): Promise<SceneViewResult> {
++    const {id, endpoint: endpointId, group_id, scene_id, desired} = request;
++    const identity = {id, endpoint: endpointId, group_id, scene_id};
++    if (!device || device.type === "Coordinator") return {...identity, result: "unavailable", reason: "Unknown scene device"};
++    const endpoint = device.getEndpoint(endpointId);
++    if (!endpoint) return {...identity, result: "unavailable", reason: "Unknown scene endpoint"};
++    if (!endpoint.supportsInputCluster("genScenes")) return {...identity, result: "unsupported", reason: "Scenes input cluster not advertised"};
++
++    let expected: SceneViewState;
++    try {
++        expected = expectedScene(endpoint, desired);
++    } catch {
++        return {...identity, result: "unavailable", reason: "Cannot project desired scene using stock scene_add"};
++    }
++    let reply = await viewOnce(endpoint, group_id, scene_id, true);
++    if (reply.result === "unsupported" && reply.tryStandard) reply = await viewOnce(endpoint, group_id, scene_id, false);
++    if (reply.result === "found") return {...identity, result: "found", observed: reply.observed, expected};
++    if (reply.result === "missing") return {...identity, result: "missing", expected};
++    return {...identity, result: reply.result, reason: reply.reason};
++}
+diff --git a/lib/zigbee.ts b/lib/zigbee.ts
+index 68ec086..e28c68e 100644
+--- a/lib/zigbee.ts
++++ b/lib/zigbee.ts
+@@ -287,6 +287,11 @@ export default class Zigbee {
+         }
+     }
+ 
++    // Unlike resolveEntity, this cannot resolve aliases or create settings/groups.
++    getDeviceByIeeeAddr(ieeeAddr: string): zh.Device | undefined {
++        return this.#herdsman.getDeviceByIeeeAddr(ieeeAddr);
++    }
++
+     @bind private resolveDevice(ieeeAddr: string): Device | undefined {
+         if (!this.deviceLookup.has(ieeeAddr)) {
+             const device = this.#herdsman.getDeviceByIeeeAddr(ieeeAddr);
+diff --git a/test/extensions/sceneView.test.ts b/test/extensions/sceneView.test.ts
+new file mode 100644
+index 0000000..0ac6bb5
+--- /dev/null
++++ b/test/extensions/sceneView.test.ts
+@@ -0,0 +1,229 @@
++// Load the upstream temporary settings fixture before importing Bridge.
++import "../mocks/data";
++import {describe, expect, it, vi} from "vitest";
++import {Zcl} from "zigbee-herdsman";
++import Bridge from "../../lib/extension/bridge";
++
++const identity = {id: "0x0017880104e45517", endpoint: 11, group_id: 0x1234, scene_id: 5};
++const request = {...identity, desired: {state: "ON", transition_ds: 23}, transaction: "read:11"} as const;
++const requestTopic = "zigbee2mqtt/bridge/request/device/scene/view";
++const responseTopic = "bridge/response/device/scene/view";
++
++// Success, matching identity, 23 deciseconds, empty name, OFF, brightness 42, XY [0x1234, 0xabcd].
++const enhancedFound = "19 a1 41 00 34 12 05 17 00 00 06 00 01 00 08 00 01 2a 00 03 04 34 12 cd ab";
++const enhancedMissing = "19 a1 41 8b 34 12 05";
++const enhancedUnsupported = "18 a1 0b 41 81";
++const standardFound = "19 a2 01 00 34 12 05 03 00 00 06 00 01 01";
++
++function fixture(...frames: (string | Error | Promise<never>)[]) {
++    const commands: unknown[][] = [];
++    const lookups: string[] = [];
++    const endpointLookups: number[] = [];
++    const published: [string, unknown][] = [];
++    let supportsScenes = true;
++    const endpoint = {
++        supportsInputCluster(cluster: string) {
++            return supportsScenes && cluster === "genScenes";
++        },
++        getClusterAttributeValue(cluster: string, attribute: string) {
++            expect(cluster).toBe("lightingColorCtrl");
++            return {colorTempPhysicalMin: 250, colorTempPhysicalMax: 450}[attribute];
++        },
++        async zclCommand(...args: unknown[]) {
++            commands.push(args);
++            const next = frames.shift();
++            if (next instanceof Error) throw next;
++            if (typeof next === "string") {
++                const bytes = Buffer.from(next.replaceAll(" ", ""), "hex");
++                // Run the real (pinned) Herdsman decoder before returning from the endpoint dummy.
++                return Zcl.Frame.fromBuffer(5, Zcl.Header.fromBuffer(bytes), bytes, {});
++            }
++            return await next;
++        },
++    };
++    const zigbee = {
++        getDeviceByIeeeAddr(id: string) {
++            lookups.push(id);
++            if (id !== identity.id) return;
++            return {
++                type: "Router",
++                getEndpoint(endpointId: number) {
++                    endpointLookups.push(endpointId);
++                    return endpointId === 11 ? endpoint : undefined;
++                },
++            };
++        },
++    };
++    const mqtt = {publish: (topic: string, response: string) => published.push([topic, JSON.parse(response)])};
++    // Only the two ports used by Bridge.onMQTTMessage are needed; no controller startup, MQTT, or radio.
++    const bridge = new Bridge(...([zigbee, mqtt] as unknown as ConstructorParameters<typeof Bridge>));
++    return {
++        commands,
++        lookups,
++        endpointLookups,
++        published,
++        omitScenesCluster: () => {
++            supportsScenes = false;
++        },
++        send: (payload: unknown) => bridge.onMQTTMessage({topic: requestTopic, message: JSON.stringify(payload)}),
++    };
++}
++
++describe("bridge device/scene/view", () => {
++    it("probes capability with the normal transaction envelope and without even looking up a device", async () => {
++        const f = fixture();
++        await f.send({probe: true, transaction: "scene-cap"});
++        expect(f.published).toEqual([[responseTopic, {status: "ok", data: {scene_view_version: 1}, transaction: "scene-cap"}]]);
++        expect(f.lookups).toEqual([]);
++        expect(f.commands).toEqual([]);
++    });
++
++    it("reads the exact endpoint and tuple without writing, and independently projects configured fields", async () => {
++        const f = fixture(enhancedFound);
++        await f.send({...request, desired: {...request.desired, brightness: 180, color_temp: 500}});
++        expect(f.lookups).toEqual([identity.id]);
++        expect(f.endpointLookups).toEqual([11]);
++        expect(f.commands).toEqual([
++            [
++                "genScenes",
++                "enhancedView",
++                {groupid: 0x1234, sceneid: 5},
++                {timeout: 1500, disableDefaultResponse: false, disableRecovery: true, sendPolicy: "immediate"},
++                undefined,
++                false,
++                Zcl.FrameType.SPECIFIC,
++            ],
++        ]);
++        expect(f.published).toEqual([
++            [
++                responseTopic,
++                {
++                    status: "ok",
++                    transaction: request.transaction,
++                    data: {
++                        ...identity,
++                        result: "found",
++                        observed: {transition_ds: 23, state: "OFF", brightness: 42, color_xy: [0x1234, 0xabcd]},
++                        // The stock converter clamps 500 on this endpoint to 450 mireds before quantizing XY.
++                        expected: {transition_ds: 23, state: "ON", brightness: 180, color_xy: [33004, 27214]},
++                    },
++                },
++            ],
++        ]);
++    });
++
++    it("maps only the matching Scenes NOT_FOUND reply to missing, omitting unconfigured expectations", async () => {
++        const f = fixture(enhancedMissing);
++        await f.send(request);
++        expect(f.published).toEqual([
++            [responseTopic, {status: "ok", transaction: request.transaction, data: {...identity, result: "missing", expected: request.desired}}],
++        ]);
++        expect(f.commands.map((call) => call[1])).toEqual(["enhancedView"]);
++    });
++
++    it("falls back to standard View after explicit command rejection, converting seconds to deciseconds", async () => {
++        const f = fixture(enhancedUnsupported, standardFound);
++        await f.send(request);
++        expect(f.commands.map((call) => call.slice(0, 3))).toEqual([
++            ["genScenes", "enhancedView", {groupid: 0x1234, sceneid: 5}],
++            ["genScenes", "view", {groupid: 0x1234, sceneid: 5}],
++        ]);
++        expect(f.published).toEqual([
++            [
++                responseTopic,
++                {
++                    status: "ok",
++                    transaction: request.transaction,
++                    data: {...identity, result: "found", expected: request.desired, observed: {transition_ds: 30, state: "ON"}},
++                },
++            ],
++        ]);
++    });
++
++    it.each([
++        ["both commands unsupported", [enhancedUnsupported, "18 a2 0b 01 81"], "unsupported"],
++        ["cluster unsupported", ["18 a1 0b 41 c3"], "unsupported"],
++        ["NOT_FOUND for wrong group", ["19 a1 41 8b 35 12 05"], "unavailable"],
++        ["NOT_FOUND in Default Response", ["18 a1 0b 41 8b"], "unavailable"],
++        ["unsupported Default Response for wrong command", ["18 a1 0b 40 81"], "unavailable"],
++        ["unknown status", ["19 a1 41 01 34 12 05"], "unavailable"],
++        ["truncated extension set", ["19 a1 41 00 34 12 05 00 00 00 06 00"], "unavailable"],
++        ["invalid On/Off value", ["19 a1 41 00 34 12 05 00 00 00 06 00 01 02"], "unavailable"],
++        ["transport failure", [new Error("no route")], "unavailable"],
++        ["transport timeout with misleading error text", [new Error("NOT_FOUND timeout")], "unavailable"],
++        ["no response", [], "unavailable"],
++    ] as const)("reports %s without treating it as missing", async (_name, frames, result) => {
++        const f = fixture(...frames);
++        await f.send(request);
++        expect(f.published).toEqual([
++            [responseTopic, {status: "ok", transaction: request.transaction, data: {...identity, result, reason: expect.any(String)}}],
++        ]);
++        expect(f.commands).toHaveLength(Math.max(1, frames.length));
++    });
++
++    it("bounds the response even when the adapter queues indefinitely", async () => {
++        vi.useFakeTimers();
++        try {
++            const f = fixture(new Promise<never>(() => {}));
++            const read = f.send(request);
++            await vi.advanceTimersByTimeAsync(2000);
++            await read;
++            expect(f.published).toEqual([
++                [
++                    responseTopic,
++                    {
++                        status: "ok",
++                        transaction: request.transaction,
++                        data: {...identity, result: "unavailable", reason: "Scene View deadline exceeded"},
++                    },
++                ],
++            ]);
++            expect(f.commands.map((call) => call[1])).toEqual(["enhancedView"]);
++        } finally {
++            vi.useRealTimers();
++        }
++    });
++
++    it("distinguishes an unknown endpoint from one without the Scenes input cluster", async () => {
++        const f = fixture();
++        await f.send({...request, endpoint: 10});
++        f.omitScenesCluster();
++        await f.send(request);
++        expect(f.published.map(([, response]) => response)).toEqual([
++            {
++                status: "ok",
++                transaction: request.transaction,
++                data: {...identity, endpoint: 10, result: "unavailable", reason: "Unknown scene endpoint"},
++            },
++            {
++                status: "ok",
++                transaction: request.transaction,
++                data: {...identity, result: "unsupported", reason: "Scenes input cluster not advertised"},
++            },
++        ]);
++        expect(f.commands).toEqual([]);
++    });
++
++    it.each([
++        null,
++        {...request, id: "room/lamp"},
++        {...request, endpoint: "11"},
++        {...request, endpoint: 255},
++        {...request, group_id: 0xfff8},
++        {...request, scene_id: 256},
++        {...request, group_id: 0, scene_id: 0},
++        {...request, desired: {...request.desired, state: "on"}},
++        {...request, desired: {...request.desired, brightness: 255}},
++        {...request, desired: {...request.desired, color_temp: 0}},
++        {...request, desired: {...request.desired, transition_ds: 1.5}},
++        {...request, desired: {...request.desired, transition_ds: 65536}},
++        {probe: true, transaction: 123},
++    ])("rejects malformed or out-of-range input without device lookup: %j", async (payload) => {
++        const f = fixture();
++        await f.send(payload);
++        const tx = payload && typeof payload.transaction === "string" ? {transaction: payload.transaction} : {};
++        expect(f.published).toEqual([[responseTopic, {status: "error", data: {}, error: "Invalid scene view request", ...tx}]]);
++        expect(f.lookups).toEqual([]);
++        expect(f.commands).toEqual([]);
++    });
++});
