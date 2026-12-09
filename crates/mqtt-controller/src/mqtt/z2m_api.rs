@@ -36,7 +36,7 @@ pub enum StateCacheError {
     Message(#[from] tokio_tungstenite::tungstenite::Error),
     #[error("invalid JSON in WebSocket message: {0}")]
     Json(#[from] serde_json::Error),
-    #[error("state dump timed out after {0:?}")]
+    #[error("WebSocket state-cache attempt timed out after {0:?}")]
     Timeout(Duration),
 }
 
@@ -115,14 +115,17 @@ pub async fn fetch_device_states_with_retry(
 ///   2. Per-device cached state. Group state is not required in the replay.
 ///
 /// We collect until every non-coordinator device from `bridge/devices`
-/// has a state entry (or the timeout elapses). The controller derives zone
-/// state from bulb reports, so it does not need to wait for group state.
+/// has a state entry (or the timeout elapses). The same deadline bounds
+/// connection setup and the replay. The controller derives zone state from
+/// bulb reports, so it does not need to wait for group state.
 pub async fn fetch_device_states(
     ws_url: &str,
     timeout: Duration,
 ) -> Result<HashMap<String, Value>, StateCacheError> {
-    let (ws_stream, _response) = connect_async(ws_url)
+    let deadline = tokio::time::Instant::now() + timeout;
+    let (ws_stream, _response) = tokio::time::timeout_at(deadline, connect_async(ws_url))
         .await
+        .map_err(|_| StateCacheError::Timeout(timeout))?
         .map_err(|e| StateCacheError::Connect {
             url: ws_url.to_string(),
             source: e,
@@ -132,7 +135,6 @@ pub async fn fetch_device_states(
     let mut device_names: Option<HashSet<String>> = None;
     let mut group_names: Option<HashSet<String>> = None;
     let mut states: HashMap<String, Value> = HashMap::new();
-    let deadline = tokio::time::Instant::now() + timeout;
 
     loop {
         let msg = match tokio::time::timeout_at(deadline, read.next()).await {
