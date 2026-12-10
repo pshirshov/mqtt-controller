@@ -12,6 +12,7 @@ use crate::config::Config;
 use crate::mqtt::zwave_api::{ZwaveApiClient, ZwaveNode};
 use crate::mqtt::MqttConfig;
 
+use super::report::{CheckKey, DeviceReport, DeviceStatus};
 use super::{ProvisionOptions, ReconcileSummary};
 
 /// Reconcile Z-Wave plug names and locations against the device catalog.
@@ -29,17 +30,37 @@ pub async fn reconcile_zwave_names(
     mqtt_config: &MqttConfig,
     options: &ProvisionOptions,
 ) -> anyhow::Result<ReconcileSummary> {
+    reconcile_zwave_names_with_report(config, mqtt_config, options, &DeviceReport::new(config)).await
+}
+
+pub(super) async fn reconcile_zwave_names_with_report(
+    config: &Config,
+    mqtt_config: &MqttConfig,
+    options: &ProvisionOptions,
+    report: &DeviceReport,
+) -> anyhow::Result<ReconcileSummary> {
     struct Desired<'a> {
         name: &'a str,
         location: Option<&'a str>,
     }
     let mut desired: BTreeMap<u16, Desired<'_>> = BTreeMap::new();
     for (name, entry) in &config.devices {
-        if let Some(node_id) = entry.zwave_node_id() {
-            desired.insert(node_id, Desired {
-                name: name.as_str(),
-                location: entry.description(),
-            });
+        let Some(node_id) = entry.zwave_node_id() else {
+            if entry.is_zwave_plug() {
+                record_unchecked_node(report, name, entry.description(), "No Z-Wave node ID configured");
+            }
+            continue;
+        };
+        if let Some(previous) = desired.insert(node_id, Desired {
+            name: name.as_str(),
+            location: entry.description(),
+        }) {
+            record_unchecked_node(
+                report,
+                previous.name,
+                previous.location,
+                "Z-Wave node ID also configured for another device; this entry was skipped",
+            );
         }
     }
 
@@ -52,7 +73,11 @@ pub async fn reconcile_zwave_names(
         "zwave: checking node names and locations"
     );
 
-    let (mut client, nodes) = fetch_zwave_nodes(mqtt_config, options).await?;
+    let (mut client, nodes) = fetch_zwave_nodes(mqtt_config, options).await.inspect_err(|_| {
+        for entry in desired.values() {
+            record_unchecked_node(report, entry.name, entry.location, "Z-Wave JS UI node inventory unavailable");
+        }
+    })?;
     let nodes_by_id: BTreeMap<u16, ZwaveNode> =
         nodes.into_iter().map(|n| (n.node_id, n)).collect();
 
@@ -65,6 +90,12 @@ pub async fn reconcile_zwave_names(
                 desired = desired.name,
                 "zwave: node not found (offline or not paired); skipping"
             );
+            record_unchecked_node(
+                report,
+                desired.name,
+                desired.location,
+                "Node ID absent from Z-Wave JS UI node inventory",
+            );
             continue;
         };
 
@@ -73,6 +104,12 @@ pub async fn reconcile_zwave_names(
                 node_id,
                 name = desired.name,
                 "[skip] name already matches"
+            );
+            report.record(
+                desired.name,
+                CheckKey::ZwaveName,
+                DeviceStatus::Matched,
+                "Name matches Z-Wave JS UI node inventory at the configured node ID",
             );
             summary.skipped += 1;
         } else {
@@ -84,9 +121,20 @@ pub async fn reconcile_zwave_names(
                 "zwave: {verb}"
             );
             if !options.dry_run {
-                client.set_node_name(node_id, desired.name, options.timeout).await?;
+                report.zwave_reply(
+                    desired.name,
+                    CheckKey::ZwaveName,
+                    client.set_node_name(node_id, desired.name, options.timeout).await,
+                )?;
                 tokio::time::sleep(options.settle * 2).await;
                 summary.touched += 1;
+            } else {
+                report.record(
+                    desired.name,
+                    CheckKey::ZwaveName,
+                    DeviceStatus::NotChecked,
+                    "Name differs in Z-Wave JS UI inventory; dry run did not rename",
+                );
             }
         }
 
@@ -96,6 +144,12 @@ pub async fn reconcile_zwave_names(
                     node_id,
                     location = desired_loc,
                     "[skip] location already matches"
+                );
+                report.record(
+                    desired.name,
+                    CheckKey::ZwaveLocation,
+                    DeviceStatus::Matched,
+                    "Location matches Z-Wave JS UI node inventory",
                 );
                 summary.skipped += 1;
             } else {
@@ -107,9 +161,20 @@ pub async fn reconcile_zwave_names(
                     "zwave: {verb} location"
                 );
                 if !options.dry_run {
-                    client.set_node_location(node_id, desired_loc, options.timeout).await?;
+                    report.zwave_reply(
+                        desired.name,
+                        CheckKey::ZwaveLocation,
+                        client.set_node_location(node_id, desired_loc, options.timeout).await,
+                    )?;
                     tokio::time::sleep(options.settle * 2).await;
                     summary.touched += 1;
+                } else {
+                    report.record(
+                        desired.name,
+                        CheckKey::ZwaveLocation,
+                        DeviceStatus::NotChecked,
+                        "Location differs in Z-Wave JS UI inventory; dry run did not update it",
+                    );
                 }
             }
         }
@@ -117,6 +182,18 @@ pub async fn reconcile_zwave_names(
 
     client.disconnect().await;
     Ok(summary)
+}
+
+fn record_unchecked_node(
+    report: &DeviceReport,
+    name: &str,
+    location: Option<&str>,
+    detail: &'static str,
+) {
+    report.record(name, CheckKey::ZwaveName, DeviceStatus::NotChecked, detail);
+    if location.is_some() {
+        report.record(name, CheckKey::ZwaveLocation, DeviceStatus::NotChecked, detail);
+    }
 }
 
 /// Connect + getNodes with retries on the start-race errors we see when

@@ -10,11 +10,12 @@ use std::time::Duration;
 use common::TestBroker;
 use mqtt_controller::config::Config;
 use mqtt_controller::mqtt::MqttConfig;
-use mqtt_controller::provision::Z2mClient;
 use mqtt_controller::provision::scene_readback::{
     ScanProgress, ScenePlanError, SceneRepairStatus, SceneScan, SceneStatus, repair,
     scan as scan_with_progress,
 };
+use mqtt_controller::provision::worker::{Phase, ProvisioningHandle, RequestError, Snapshot};
+use mqtt_controller::provision::{ProvisionOptions, Z2mClient};
 use rumqttc::{AsyncClient, Event, MqttOptions, Packet, QoS};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -211,6 +212,108 @@ impl Driver {
             .unwrap();
         Self { mock, task }
     }
+}
+
+async fn finished_scan(worker: &ProvisioningHandle) -> Snapshot {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let snapshot = worker.snapshot();
+            if snapshot.phase == Phase::Idle {
+                assert!(
+                    snapshot.review.is_some(),
+                    "scan failed: {:?}",
+                    snapshot.error
+                );
+                return snapshot;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("scan did not finish")
+}
+
+#[tokio::test]
+async fn staged_scene_history_keeps_other_groups_visible_but_cannot_authorize_repairs() {
+    let broker = TestBroker::start().await;
+    let mut group_inventory = groups(7, &[B]);
+    let mut second_group = group_inventory[0].clone();
+    second_group["id"] = json!(8);
+    second_group["friendly_name"] = json!("z-office-all");
+    group_inventory.as_array_mut().unwrap().push(second_group);
+    let driver = Driver::start(&broker, group_inventory).await;
+    let mut config = serde_json::to_value(config()).unwrap();
+    config["name_by_address"] = json!({(B): "right"});
+    config["devices"] = json!({"right": {"kind":"light", "ieee_address":B, "room":"Office"}});
+    config["rooms"][0]["members"] = json!(["right/11"]);
+    config["rooms"][0]["scenes"]["slots"] =
+        json!({"all":{"from":"00:00","to":"24:00","scene_ids":[2]}});
+    let mut second_room = config["rooms"][0].clone();
+    second_room["name"] = json!("office-all");
+    second_room["group_name"] = json!("z-office-all");
+    second_room["id"] = json!(8);
+    config["rooms"].as_array_mut().unwrap().push(second_room);
+    let config = Arc::new(serde_json::from_value(config).unwrap());
+    let mqtt = MqttConfig::new("127.0.0.1", broker.port, "test", "", "history-worker");
+    let options = ProvisionOptions {
+        timeout: Duration::from_secs(1),
+        fetch_attempts: 1,
+        fetch_retry: Duration::ZERO,
+        ..ProvisionOptions::default()
+    };
+    let (worker, task) =
+        ProvisioningHandle::spawn(config, mqtt, "ws://127.0.0.1:1".into(), options);
+    let all = finished_scan(&worker).await;
+    assert_eq!(all.scene_history.len(), 2);
+    assert_eq!(all.device_results[0].id, "right");
+    assert!(all.reconciliation_finished_at.is_some());
+    assert!(
+        all.scene_history
+            .iter()
+            .all(|entry| entry.device_id.as_deref() == Some("right"))
+    );
+    let initial_sibling = all
+        .scene_history
+        .iter()
+        .find(|entry| entry.inspection.key.group_id == 8)
+        .unwrap();
+    assert_eq!(initial_sibling.inspection.status, SceneStatus::Missing);
+    let sibling_key = initial_sibling.inspection.key.clone();
+    worker.scan(Some("office".into())).unwrap();
+    let scoped = finished_scan(&worker).await;
+    assert_ne!(all.review, scoped.review);
+    assert_eq!(scoped.scan.as_ref().unwrap().entries.len(), 1);
+    let sibling = scoped
+        .scene_history
+        .iter()
+        .find(|entry| entry.inspection.key == sibling_key)
+        .unwrap();
+    assert_eq!(sibling.checked_at, initial_sibling.checked_at);
+    assert_eq!(sibling.inspection.status, SceneStatus::Missing);
+    assert_eq!(
+        worker.repair(scoped.review.unwrap(), vec![sibling_key]),
+        Err(RequestError::InvalidSelection)
+    );
+    assert!(driver.mock.lock().unwrap().writes.is_empty());
+    task.abort();
+}
+
+#[tokio::test]
+async fn missing_inventory_endpoint_reports_the_configured_device_without_a_repair_target() {
+    let broker = TestBroker::start().await;
+    let driver = Driver::start(&broker, groups(7, &[B])).await;
+    let mut desired = serde_json::to_value(config()).unwrap();
+    desired["devices"] = json!({"unseen": {"kind":"light", "ieee_address":"0x0017880100000004"}});
+    desired["rooms"][0]["members"] = json!(["unseen/11"]);
+    let desired = serde_json::from_value(desired).unwrap();
+    let client = connect(&broker, Duration::from_secs(3)).await;
+    let result = scan(&client, &desired, None).await.unwrap();
+    assert!(result.entries.is_empty());
+    assert_eq!(result.issues.len(), 1);
+    assert_eq!(result.issues[0].device_id.as_deref(), Some("unseen"));
+    let mock = driver.mock.lock().unwrap();
+    assert!(mock.view_calls.is_empty());
+    assert!(mock.writes.is_empty());
 }
 
 async fn scan(

@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use crate::config::Config;
 
 use super::client::{ExistingGroup, Z2mClient};
+use super::report::{CheckKey, DeviceReport, DeviceStatus};
 use super::{ProvisionError, ProvisionOptions, ReconcileSummary};
 
 /// Returns `(summary, state_changed)`. `state_changed` signals to the
@@ -21,6 +22,7 @@ pub async fn reconcile_groups(
     config: &Config,
     mut existing: Vec<ExistingGroup>,
     options: &ProvisionOptions,
+    report: &DeviceReport,
 ) -> Result<(ReconcileSummary, bool), ProvisionError> {
     let mut summary = ReconcileSummary::default();
     let mut state_changed = false;
@@ -158,11 +160,22 @@ pub async fn reconcile_groups(
         if room.members.is_empty() && !options.prune {
             continue;
         }
+        let normalize = |s: &str| normalize_member_key(s, &config.name_by_address);
         let Some(existing_group) = by_name.get(&room.group_name) else {
             if options.dry_run {
                 tracing::info!(
                     name = %room.group_name,
                     "[dry-run] skipping member diff (group would be created first)"
+                );
+            }
+            for member in &room.members {
+                record_membership(
+                    report,
+                    config,
+                    &room.group_name,
+                    &normalize(member),
+                    DeviceStatus::NotChecked,
+                    "Group absent from Zigbee2MQTT group inventory; membership not checked",
                 );
             }
             continue;
@@ -171,7 +184,6 @@ pub async fn reconcile_groups(
         // Member keys live in the config as "<friendly_name>/<endpoint>".
         // z2m's bridge/groups always returns ieee_address; normalize
         // both sides through the canonical mapping so the diff matches.
-        let normalize = |s: &str| normalize_member_key(s, &config.name_by_address);
         let desired: HashSet<String> = room.members.iter().map(|m| normalize(m)).collect();
         let current: HashSet<String> = existing_group
             .members
@@ -182,8 +194,26 @@ pub async fn reconcile_groups(
         let missing: Vec<String> = desired.difference(&current).cloned().collect();
         let extra: Vec<String> = current.difference(&desired).cloned().collect();
 
+        for member in desired.intersection(&current) {
+            record_membership(
+                report,
+                config,
+                &room.group_name,
+                member,
+                DeviceStatus::Matched,
+                "Endpoint listed in Zigbee2MQTT group inventory",
+            );
+        }
         for member in &missing {
             let Some((device, endpoint)) = parse_member_key(member) else {
+                record_membership(
+                    report,
+                    config,
+                    &room.group_name,
+                    member,
+                    DeviceStatus::Failed,
+                    "Configured group member has an invalid endpoint",
+                );
                 return Err(ProvisionError::Invariant(format!(
                     "malformed member {member:?} in room {:?}",
                     room.name
@@ -195,11 +225,26 @@ pub async fn reconcile_groups(
                 "add"
             };
             tracing::info!(member = %member, group = %room.group_name, "{verb} member to group");
+            let id = catalog_member(config, &device);
+            let (_, endpoint_text) = member_report_parts(member);
+            let key = CheckKey::membership(&room.group_name, endpoint_text);
             if !options.dry_run {
-                client.add_member(&room.group_name, &device, endpoint).await?;
+                let outcome = client.add_member(&room.group_name, &device, endpoint).await;
+                if let Some(id) = id {
+                    report.zigbee_reply(id, key, outcome)?;
+                } else {
+                    outcome?;
+                }
                 tokio::time::sleep(options.settle).await;
                 summary.touched += 1;
                 state_changed = true;
+            } else if let Some(id) = id {
+                report.record(
+                    id,
+                    key,
+                    DeviceStatus::NotChecked,
+                    "Endpoint absent from Zigbee2MQTT group inventory; dry run did not add it",
+                );
             }
         }
 
@@ -218,11 +263,28 @@ pub async fn reconcile_groups(
                     group = %room.group_name,
                     "{verb} member from group"
                 );
+                let id = catalog_member(config, &device);
+                let key = CheckKey::GroupRemoval {
+                    group: room.group_name.clone(),
+                    endpoint: endpoint.to_string(),
+                };
                 if !options.dry_run {
-                    client.remove_member(&room.group_name, &device, endpoint).await?;
+                    let outcome = client.remove_member(&room.group_name, &device, endpoint).await;
+                    if let Some(id) = id {
+                        report.zigbee_reply(id, key, outcome)?;
+                    } else {
+                        outcome?;
+                    }
                     tokio::time::sleep(options.settle).await;
                     summary.touched += 1;
                     state_changed = true;
+                } else if let Some(id) = id {
+                    report.record(
+                        id,
+                        key,
+                        DeviceStatus::NotChecked,
+                        "Extra endpoint listed in Zigbee2MQTT group inventory; dry run did not remove it",
+                    );
                 }
             }
         } else {
@@ -242,7 +304,10 @@ pub async fn reconcile_groups(
 
 /// Translate any `0x...` device part of a member key to its canonical
 /// friendly name. Mirrors `normalize_member_key` in hue_setup.py.
-fn normalize_member_key(member: &str, name_by_address: &std::collections::BTreeMap<String, String>) -> String {
+pub(super) fn normalize_member_key(
+    member: &str,
+    name_by_address: &std::collections::BTreeMap<String, String>,
+) -> String {
     let Some((device, endpoint)) = member.rsplit_once('/') else {
         return member.to_string();
     };
@@ -252,6 +317,37 @@ fn normalize_member_key(member: &str, name_by_address: &std::collections::BTreeM
         return format!("{name}/{endpoint}");
     }
     member.to_string()
+}
+
+/// Keep the same key as the diff, even when endpoint parsing later fails.
+pub(super) fn member_report_parts(member: &str) -> (&str, &str) {
+    member.rsplit_once('/').unwrap_or((member, "?"))
+}
+
+fn record_membership(
+    report: &DeviceReport,
+    config: &Config,
+    group: &str,
+    member: &str,
+    status: DeviceStatus,
+    detail: &'static str,
+) {
+    let (device, endpoint) = member_report_parts(member);
+    if let Some(id) = catalog_member(config, device) {
+        report.record(id, CheckKey::membership(group, endpoint), status, detail);
+    }
+}
+
+/// Attribute the diff or action to a known catalog row. A raw IEEE may
+/// have no rename alias but still name exactly one configured device.
+/// This lookup never changes the MQTT target.
+pub(super) fn catalog_member<'a>(config: &'a Config, device: &str) -> Option<&'a str> {
+    if let Some((id, _)) = config.devices.get_key_value(device) {
+        return Some(id);
+    }
+    let mut matching = config.devices.iter().filter(|(_, entry)| entry.ieee_address() == device);
+    let (id, _) = matching.next()?;
+    matching.next().is_none().then_some(id.as_str())
 }
 
 fn parse_member_key(member: &str) -> Option<(String, u32)> {

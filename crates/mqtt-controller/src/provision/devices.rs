@@ -10,6 +10,7 @@ use serde_json::Value;
 use crate::config::Config;
 
 use super::client::Z2mClient;
+use super::report::{CheckKey, DeviceReport, DeviceStatus};
 use super::{ProvisionError, ProvisionOptions, ReconcileSummary};
 
 pub async fn reconcile_devices(
@@ -17,6 +18,7 @@ pub async fn reconcile_devices(
     config: &Config,
     state_cache: &HashMap<String, Value>,
     options: &ProvisionOptions,
+    report: &DeviceReport,
 ) -> Result<ReconcileSummary, ProvisionError> {
     let mut summary = ReconcileSummary::default();
 
@@ -28,6 +30,14 @@ pub async fn reconcile_devices(
         // Z-Wave plugs are not managed by zigbee2mqtt — their options
         // (if any) must be set via the Z-Wave JS UI API, not z2m /set.
         if entry.is_zwave_plug() {
+            for key in opts.keys() {
+                report.record(
+                    friendly_name,
+                    CheckKey::Option(key.clone()),
+                    DeviceStatus::NotChecked,
+                    "This provisioner does not check Z-Wave device options",
+                );
+            }
             continue;
         }
 
@@ -41,12 +51,19 @@ pub async fn reconcile_devices(
         let existing_obj = existing_state.and_then(|s| s.as_object());
 
         for (opt_key, opt_value) in opts {
+            let key = CheckKey::Option(opt_key.clone());
             let current = existing_obj.and_then(|o| o.get(opt_key));
             if !options.force_options && current == Some(opt_value) {
                 tracing::info!(
                     device = %friendly_name,
                     key = %opt_key,
                     "[skip] option: already at desired value"
+                );
+                report.record(
+                    friendly_name,
+                    key,
+                    DeviceStatus::Matched,
+                    "Option matches Zigbee2MQTT WebSocket state cache (not device readback)",
                 );
                 summary.skipped += 1;
                 continue;
@@ -69,9 +86,32 @@ pub async fn reconcile_devices(
                         .into_iter()
                         .collect(),
                 );
-                client.set_device_options(friendly_name, &body).await?;
+                let outcome = client.set_device_options(friendly_name, &body).await;
+                let (status, detail) = if outcome.is_ok() {
+                    (
+                        DeviceStatus::SentUnverified,
+                        "Queued for MQTT /set; application by the device was not verified",
+                    )
+                } else {
+                    (DeviceStatus::Failed, "Could not queue the MQTT /set request")
+                };
+                report.record(friendly_name, key, status, detail);
+                outcome?;
                 tokio::time::sleep(options.settle).await;
                 summary.touched += 1;
+            } else {
+                report.record(
+                    friendly_name,
+                    key,
+                    DeviceStatus::NotChecked,
+                    if options.force_options {
+                        "Dry run did not send the forced MQTT /set"
+                    } else if current.is_some() {
+                        "Option differs in Zigbee2MQTT state cache; dry run did not send /set"
+                    } else {
+                        "Option absent from Zigbee2MQTT state cache; dry run did not send /set"
+                    },
+                );
             }
         }
     }

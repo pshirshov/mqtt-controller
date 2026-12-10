@@ -34,6 +34,7 @@ mod descriptions;
 mod devices;
 mod groups;
 mod names;
+pub mod report;
 pub mod scene_readback;
 pub mod worker;
 pub mod zwave;
@@ -49,6 +50,7 @@ use crate::config::Config;
 use crate::mqtt::MqttConfig;
 
 pub use client::Z2mClient;
+use report::DeviceReport;
 
 /// Knobs that control how aggressive provisioning is.
 #[derive(Debug, Clone, Copy)]
@@ -131,13 +133,25 @@ pub async fn reconcile(
     z2m_ws_url: &str,
     options: ProvisionOptions,
 ) -> anyhow::Result<ReconcileSummary> {
+    reconcile_with_report(config, mqtt, z2m_ws_url, options, &DeviceReport::new(config)).await
+}
+
+/// Reconcile with live evidence for the configured devices. The caller owns
+/// a fresh report seeded from the same config, including on partial failure.
+pub async fn reconcile_with_report(
+    config: &Config,
+    mqtt: MqttConfig,
+    z2m_ws_url: &str,
+    options: ProvisionOptions,
+    report: &DeviceReport,
+) -> anyhow::Result<ReconcileSummary> {
     let mut summary = ReconcileSummary::default();
 
     // Phase 0: Z-Wave node renames (independent of zigbee2mqtt).
     // Best-effort: a getNodes timeout / "client not connected" during
     // broker or zwave-js-ui startup must not abort zigbee group/scene
     // reconcile (and must not take the lighting daemon down with it).
-    match zwave::reconcile_zwave_names(config, &mqtt, &options).await {
+    match zwave::reconcile_zwave_names_with_report(config, &mqtt, &options, report).await {
         Ok(zwave_summary) => summary += zwave_summary,
         Err(e) => {
             tracing::warn!(
@@ -163,7 +177,7 @@ pub async fn reconcile(
 
     // Phase 1: device renames (only if name_by_address is non-empty).
     if !config.name_by_address.is_empty() {
-        let s = names::reconcile_names(&client, config, &existing_devices, &options).await?;
+        let s = names::reconcile_names(&client, config, &existing_devices, &options, report).await?;
         summary += s;
         if s.touched > 0 && !options.dry_run {
             tokio::time::sleep(options.settle).await;
@@ -172,9 +186,10 @@ pub async fn reconcile(
 
     // Phase 1b: device descriptions.
     {
-        let s =
-            descriptions::reconcile_descriptions(&client, config, &existing_devices, &options)
-                .await?;
+        let s = descriptions::reconcile_descriptions(
+            &client, config, &existing_devices, &options, report,
+        )
+        .await?;
         summary += s;
         if s.touched > 0 && !options.dry_run {
             tokio::time::sleep(options.settle).await;
@@ -190,7 +205,7 @@ pub async fn reconcile(
     )
     .await?;
     let (group_summary, _) =
-        groups::reconcile_groups(&client, config, existing_groups, &options).await?;
+        groups::reconcile_groups(&client, config, existing_groups, &options, report).await?;
     summary += group_summary;
 
     // Bulk-fetch all device state via z2m's WebSocket API before the
@@ -212,7 +227,8 @@ pub async fn reconcile(
     })?;
 
     // Phase 4: per-device options.
-    let device_summary = devices::reconcile_devices(&client, config, &state_cache, &options).await?;
+    let device_summary =
+        devices::reconcile_devices(&client, config, &state_cache, &options, report).await?;
     summary += device_summary;
 
     client.shutdown().await;

@@ -106,6 +106,27 @@ async fn startup_reconciliation_does_not_block_light_controls_or_grant_unauthori
     assert_eq!(status, 200);
     assert_eq!(snapshot["admin_configured"], true);
     assert_eq!(snapshot["provisioning"]["phase"], "reconciling");
+    assert_eq!(
+        snapshot["provisioning"]["reconciliation_finished_at"],
+        Value::Null
+    );
+    assert_eq!(
+        snapshot["provisioning"]["scene_history"],
+        serde_json::json!([])
+    );
+    let device_results = snapshot["provisioning"]["device_results"]
+        .as_array()
+        .unwrap();
+    assert!(
+        device_results
+            .iter()
+            .any(|row| row["id"] == "hue-ts-foo" && row["kind"] == "switch")
+    );
+    assert!(
+        device_results
+            .iter()
+            .any(|row| row["id"] == "hue-l-cooker" && row["kind"] == "light")
+    );
     assert!(!snapshot.to_string().contains(FIXTURE_KEY));
     let scan_path = format!("{path}/scan");
     assert_eq!(

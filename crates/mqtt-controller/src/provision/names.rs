@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use crate::config::Config;
 
 use super::client::{ExistingDevice, Z2mClient};
+use super::report::{CheckKey, DeviceReport, DeviceStatus};
 use super::{ProvisionError, ProvisionOptions, ReconcileSummary};
 
 pub async fn reconcile_names(
@@ -19,6 +20,7 @@ pub async fn reconcile_names(
     config: &Config,
     existing: &[ExistingDevice],
     options: &ProvisionOptions,
+    report: &DeviceReport,
 ) -> Result<ReconcileSummary, ProvisionError> {
     if config.name_by_address.is_empty() {
         return Ok(ReconcileSummary::default());
@@ -44,10 +46,22 @@ pub async fn reconcile_names(
                 desired = %desired_name,
                 "rename: device not present in z2m bridge/devices (offline or not paired); skipping"
             );
+            report.record(
+                desired_name,
+                CheckKey::ZigbeeName(ieee.clone()),
+                DeviceStatus::NotChecked,
+                "Address absent from Zigbee2MQTT device inventory",
+            );
             continue;
         };
         if found.friendly_name == *desired_name {
             tracing::info!(ieee = %ieee, name = %desired_name, "[skip] already named");
+            report.record(
+                desired_name,
+                CheckKey::ZigbeeName(ieee.clone()),
+                DeviceStatus::Matched,
+                "Name matches Zigbee2MQTT device inventory at the configured address",
+            );
             summary.skipped += 1;
             continue;
         }
@@ -57,9 +71,9 @@ pub async fn reconcile_names(
     // Collect names currently in use by devices that need renaming.
     // A rename A→X is blocked when X is the *current* name of another
     // device in the plan (that device hasn't been renamed yet).
-    let current_names: HashMap<&str, &str> = plan
+    let current_names: HashMap<&str, (&str, &str)> = plan
         .iter()
-        .map(|(ieee, current, _)| (current.as_str(), *ieee))
+        .map(|(ieee, current, desired)| (current.as_str(), (*ieee, *desired)))
         .collect();
 
     // Phase 1: rename blocked devices to temporaries first.
@@ -67,7 +81,7 @@ pub async fn reconcile_names(
     // another device that also needs renaming.
     let mut tmp_renamed: Vec<(&str, String)> = Vec::new(); // (ieee, tmp_name)
     for &(ieee, _, desired) in &plan {
-        if let Some(&holder_ieee) = current_names.get(desired) {
+        if let Some(&(holder_ieee, holder_target)) = current_names.get(desired) {
             if holder_ieee != ieee {
                 // The desired name is held by another device. Rename
                 // that device to a temporary first.
@@ -82,7 +96,11 @@ pub async fn reconcile_names(
                         "rename to temporary (swap conflict)"
                     );
                     if !options.dry_run {
-                        client.rename_device(holder_ieee, &tmp_name).await?;
+                        report.zigbee_reply(
+                            holder_target,
+                            CheckKey::ZigbeeTemporaryName(holder_ieee.into()),
+                            client.rename_device(holder_ieee, &tmp_name).await,
+                        )?;
                         tokio::time::sleep(options.settle).await;
                         summary.touched += 1;
                     }
@@ -110,10 +128,18 @@ pub async fn reconcile_names(
             to = %desired,
             "{verb}"
         );
+        let key = CheckKey::ZigbeeName(ieee.into());
         if !options.dry_run {
-            client.rename_device(ieee, desired).await?;
+            report.zigbee_reply(desired, key, client.rename_device(ieee, desired).await)?;
             tokio::time::sleep(options.settle).await;
             summary.touched += 1;
+        } else {
+            report.record(
+                desired,
+                key,
+                DeviceStatus::NotChecked,
+                "Name differs in Zigbee2MQTT inventory; dry run did not rename",
+            );
         }
     }
 

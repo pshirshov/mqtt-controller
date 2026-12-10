@@ -10,8 +10,9 @@ use uuid::Uuid;
 use crate::config::Config;
 use crate::mqtt::MqttConfig;
 
+use super::report::{DeviceReport, DeviceResult};
 use super::scene_readback::{
-    self, ScanProgress, SceneRepair, SceneScan, SceneStatus, SceneTargetKey,
+    self, ScanProgress, SceneInspection, SceneRepair, SceneScan, SceneStatus, SceneTargetKey,
 };
 use super::{ProvisionOptions, Z2mClient};
 
@@ -33,11 +34,22 @@ pub struct Snapshot {
     pub room: Option<String>,
     pub finished_at: Option<DateTime<Utc>>,
     pub scan: Option<SceneScan>,
+    pub scene_history: Vec<SceneHistoryEntry>,
     pub scan_progress: Option<ScanProgress>,
     pub review: Option<Uuid>,
     pub repairs: Vec<SceneRepair>,
     pub reconciliation: Option<String>,
+    pub reconciliation_finished_at: Option<DateTime<Utc>>,
+    pub device_results: Vec<DeviceResult>,
     pub error: Option<String>,
+}
+
+/// Display evidence only. Only `Snapshot::scan` can authorize a repair.
+#[derive(Clone, Serialize)]
+pub struct SceneHistoryEntry {
+    pub device_id: Option<String>,
+    pub checked_at: DateTime<Utc>,
+    pub inspection: SceneInspection,
 }
 
 struct State {
@@ -70,6 +82,7 @@ pub enum RequestError {
 #[derive(Clone)]
 pub struct ProvisioningHandle {
     state: Arc<Mutex<State>>,
+    report: DeviceReport,
     jobs: mpsc::Sender<Job>,
 }
 
@@ -89,6 +102,7 @@ impl ProvisioningHandle {
             z2m_ws_url,
             options,
             handle.state.clone(),
+            handle.report.clone(),
             jobs,
         ));
         (handle, task)
@@ -110,10 +124,13 @@ impl ProvisioningHandle {
                 room: None,
                 finished_at: None,
                 scan: None,
+                scene_history: Vec::new(),
                 scan_progress: None,
                 review: None,
                 repairs: Vec::new(),
                 reconciliation: None,
+                reconciliation_finished_at: None,
+                device_results: Vec::new(),
                 error: None,
             },
             reviewed_at: None,
@@ -121,6 +138,7 @@ impl ProvisioningHandle {
         (
             Self {
                 state: Arc::new(Mutex::new(state)),
+                report: DeviceReport::new(config),
                 jobs,
             },
             rx,
@@ -139,6 +157,8 @@ impl ProvisioningHandle {
             snapshot.review = None;
             snapshot.error = Some(RequestError::Unavailable.to_string());
         }
+        drop(state);
+        snapshot.device_results = self.report.snapshot();
         snapshot
     }
 
@@ -222,12 +242,32 @@ fn begin_scan(state: &mut State, room: Option<String>) {
     state.reviewed_at = None;
 }
 
-fn finish_scan(state: &mut State, result: anyhow::Result<SceneScan>) {
+fn finish_scan(state: &mut State, config: &Config, result: anyhow::Result<SceneScan>) {
+    let checked_at = Utc::now();
     state.snapshot.phase = Phase::Idle;
     state.snapshot.scan_progress = None;
-    state.snapshot.finished_at = Some(Utc::now());
+    state.snapshot.finished_at = Some(checked_at);
     match result {
         Ok(scan) => {
+            let scope = state.snapshot.room.as_deref();
+            state
+                .snapshot
+                .scene_history
+                .retain(|entry| scope.is_some_and(|room| room != entry.inspection.room));
+            state
+                .snapshot
+                .scene_history
+                .extend(scan.entries.iter().map(|inspection| {
+                    SceneHistoryEntry {
+                        device_id: scene_readback::unique_device_id_for_address(
+                            config,
+                            &inspection.key.ieee_address,
+                        )
+                        .map(str::to_owned),
+                        checked_at,
+                        inspection: inspection.clone(),
+                    }
+                }));
             state.snapshot.review = Some(Uuid::new_v4());
             state.snapshot.scan = Some(scan);
             state.reviewed_at = Some(Instant::now());
@@ -245,6 +285,7 @@ async fn run(
     z2m_ws_url: String,
     options: ProvisionOptions,
     state: Arc<Mutex<State>>,
+    report: DeviceReport,
     mut jobs: mpsc::Receiver<Job>,
 ) {
     assert!(!options.dry_run && !options.prune && !options.force_options);
@@ -252,20 +293,22 @@ async fn run(
         tracing::error!(%error, "invalid topology; provisioning will not run");
         return;
     }
-    let startup = super::reconcile(&config, mqtt.clone(), &z2m_ws_url, options).await;
+    let startup =
+        super::reconcile_with_report(&config, mqtt.clone(), &z2m_ws_url, options, &report).await;
     let description = match startup {
         Ok(summary) => format!(
             "{} updated, {} already matched",
             summary.touched, summary.skipped
         ),
         Err(error) => {
-            tracing::warn!(%error, "startup provisioning failed; continuing with scene scan");
-            format!("Incomplete: {error:#}")
+            tracing::warn!(error = %format_args!("{error:#}"), "startup provisioning failed; continuing with scene scan");
+            "Incomplete; see the controller journal for details".to_owned()
         }
     };
     {
         let mut state = state.lock().expect("provisioning state lock poisoned");
         state.snapshot.reconciliation = Some(description);
+        state.snapshot.reconciliation_finished_at = Some(Utc::now());
         begin_scan(&mut state, None);
     }
     mqtt.client_id.push_str("-scenes");
@@ -282,7 +325,22 @@ async fn run(
                 let mut state = state.lock().expect("provisioning state lock poisoned");
                 state.snapshot.phase = Phase::Idle;
                 match result {
-                    Ok(repairs) => state.snapshot.repairs = repairs,
+                    Ok(repairs) => {
+                        let checked_at = Utc::now();
+                        for repair in &repairs {
+                            if let Some(inspection) = &repair.inspection
+                                && let Some(entry) = state
+                                    .snapshot
+                                    .scene_history
+                                    .iter_mut()
+                                    .find(|entry| entry.inspection.key == repair.key)
+                            {
+                                entry.inspection = inspection.clone();
+                                entry.checked_at = checked_at;
+                            }
+                        }
+                        state.snapshot.repairs = repairs;
+                    }
                     Err(error) => {
                         tracing::warn!(%error, "scene repair job failed");
                         state.snapshot.error = Some(error.to_string());
@@ -310,6 +368,7 @@ async fn run_scan_job(
     .await;
     finish_scan(
         &mut state.lock().expect("provisioning state lock poisoned"),
+        config,
         result,
     );
 }

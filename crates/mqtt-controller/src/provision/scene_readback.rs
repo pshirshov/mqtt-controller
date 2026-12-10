@@ -151,6 +151,7 @@ impl SceneInspection {
 pub struct SceneScanIssue {
     pub room: Option<String>,
     pub bulb: Option<String>,
+    pub device_id: Option<String>,
     pub reason: String,
 }
 
@@ -265,6 +266,7 @@ pub async fn scan(
         scan.issues.push(SceneScanIssue {
             room: room.map(str::to_owned),
             bulb: None,
+            device_id: None,
             reason: format!("scene readback adapter unavailable: {err}"),
         });
         for entry in scan
@@ -563,6 +565,13 @@ fn planned_entries(
                 scan.issues.push(SceneScanIssue {
                     room: Some(r.name.clone()),
                     bulb: Some(member.clone()),
+                    device_id: member.rsplit_once('/').and_then(|(name, _)| {
+                        if config.devices.contains_key(name) {
+                            Some(name.to_string())
+                        } else {
+                            unique_device_id_for_address(config, name).map(str::to_owned)
+                        }
+                    }),
                     reason: "could not uniquely identify a configured endpoint in Z2M inventory"
                         .into(),
                 });
@@ -602,6 +611,14 @@ fn planned_entries(
         }
     }
     Ok(scan)
+}
+
+pub(super) fn unique_device_id_for_address<'a>(config: &'a Config, ieee: &str) -> Option<&'a str> {
+    let mut candidates = config.devices.iter().filter(|(_, entry)| {
+        !entry.is_zwave_plug() && entry.ieee_address().eq_ignore_ascii_case(ieee)
+    });
+    let (id, _) = candidates.next()?;
+    candidates.next().is_none().then_some(id.as_str())
 }
 
 async fn inspect(client: &Z2mClient, entry: &mut SceneInspection) {

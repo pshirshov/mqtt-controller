@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use crate::config::Config;
 
 use super::client::{ExistingDevice, Z2mClient};
+use super::report::{CheckKey, DeviceReport, DeviceStatus};
 use super::{ProvisionError, ProvisionOptions, ReconcileSummary};
 
 pub async fn reconcile_descriptions(
@@ -18,6 +19,7 @@ pub async fn reconcile_descriptions(
     config: &Config,
     existing: &[ExistingDevice],
     options: &ProvisionOptions,
+    report: &DeviceReport,
 ) -> Result<ReconcileSummary, ProvisionError> {
     let by_ieee: HashMap<&str, &ExistingDevice> = existing
         .iter()
@@ -34,12 +36,19 @@ pub async fn reconcile_descriptions(
             continue;
         };
 
+        let key = CheckKey::ZigbeeDescription;
         let ieee = entry.ieee_address();
         let Some(found) = by_ieee.get(ieee.as_str()) else {
             tracing::warn!(
                 ieee = %ieee,
                 name = %friendly_name,
                 "description: device not in z2m (offline or not paired); skipping"
+            );
+            report.record(
+                friendly_name,
+                key,
+                DeviceStatus::NotChecked,
+                "Address absent from Zigbee2MQTT device inventory",
             );
             continue;
         };
@@ -48,6 +57,12 @@ pub async fn reconcile_descriptions(
             tracing::info!(
                 device = %friendly_name,
                 "[skip] description: already matches"
+            );
+            report.record(
+                friendly_name,
+                key,
+                DeviceStatus::Matched,
+                "Description matches Zigbee2MQTT device inventory",
             );
             summary.skipped += 1;
             continue;
@@ -65,14 +80,22 @@ pub async fn reconcile_descriptions(
             "{verb} description"
         );
         if !options.dry_run {
-            client
-                .set_device_bridge_options(
-                    ieee,
-                    &serde_json::json!({ "description": desired }),
-                )
-                .await?;
+            report.zigbee_reply(
+                friendly_name,
+                key,
+                client
+                    .set_device_bridge_options(ieee, &serde_json::json!({ "description": desired }))
+                    .await,
+            )?;
             tokio::time::sleep(options.settle).await;
             summary.touched += 1;
+        } else {
+            report.record(
+                friendly_name,
+                key,
+                DeviceStatus::NotChecked,
+                "Description differs in Zigbee2MQTT inventory; dry run did not update it",
+            );
         }
     }
 
