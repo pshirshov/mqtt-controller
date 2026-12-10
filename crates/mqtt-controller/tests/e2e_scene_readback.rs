@@ -143,10 +143,14 @@ impl Driver {
                             }
                             json!({"scene_view_version":1})
                         } else {
+                            let mut expected = fields(180);
+                            if request["desired"].get("color_temp").is_none() {
+                                expected.as_object_mut().unwrap().remove("color_xy");
+                            }
                             let mut result = json!({
                                 "id":request["id"],"endpoint":request["endpoint"],
                                 "group_id":request["group_id"],"scene_id":request["scene_id"],
-                                "result":"missing","expected":fields(180),
+                                "result":"missing","expected":expected,
                             });
                             let address = request["id"].as_str().unwrap();
                             if let Some(override_view) = mock.special_views.get(address) {
@@ -197,7 +201,9 @@ impl Driver {
                     if mock.save_writes {
                         let device = publish.topic.split('/').nth(1).unwrap();
                         let mut saved = fields(180);
-                        if let Some(xy) = mock.saved_write_xy {
+                        if body["scene_add"].get("color_temp").is_none() {
+                            saved.as_object_mut().unwrap().remove("color_xy");
+                        } else if let Some(xy) = mock.saved_write_xy {
                             saved["color_xy"] = json!(xy);
                         }
                         mock.states.insert(device.into(), saved);
@@ -481,6 +487,56 @@ async fn small_xy_round_trip_offsets_do_not_trigger_or_invalidate_repairs() {
 async fn connect(broker: &TestBroker, timeout: Duration) -> Z2mClient {
     let mqtt = MqttConfig::new("127.0.0.1", broker.port, "test", "", "scene-readback-test");
     Z2mClient::connect_scene(mqtt, timeout).await.unwrap()
+}
+
+#[tokio::test]
+async fn fixed_white_scene_matches_and_repairs_without_a_color_field() {
+    let broker = TestBroker::start().await;
+    let driver = Driver::start(&broker, groups(7, &[A, B, C])).await;
+    driver.mock.lock().unwrap().states.insert(
+        C.into(),
+        json!({"transition_ds":16,"state":"ON","brightness":180}),
+    );
+    let mut desired = config();
+    desired.rooms[0].scenes.scenes[0].color_temp = None;
+    let client = connect(&broker, Duration::from_secs(2)).await;
+    let reviewed = scan(&client, &desired, Some("office")).await.unwrap();
+    let fixed_white = reviewed
+        .entries
+        .iter()
+        .find(|entry| entry.key.ieee_address == C)
+        .unwrap();
+    assert_eq!(fixed_white.status, SceneStatus::Match);
+    assert!(fixed_white.observed.unwrap().color_xy.is_none());
+    let missing = reviewed
+        .entries
+        .iter()
+        .find(|entry| entry.key.ieee_address == B)
+        .unwrap();
+    assert_eq!(missing.status, SceneStatus::Missing);
+    let result = repair(
+        &client,
+        &desired,
+        &reviewed,
+        std::slice::from_ref(&missing.key),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result[0].status, SceneRepairStatus::Verified);
+    let inspection = result[0].inspection.as_ref().unwrap();
+    assert_eq!(inspection.status, SceneStatus::Match);
+    assert!(inspection.observed.unwrap().color_xy.is_none());
+    client.shutdown().await;
+    let mock = driver.mock.lock().unwrap();
+    assert_eq!(
+        mock.writes,
+        [(
+            format!("zigbee2mqtt/{B}/11/set"),
+            json!({
+                "scene_add":{"ID":2,"group_id":7,"name":"work","transition":1.65 + 1e-4,"state":"ON","brightness":180}
+            })
+        )]
+    );
 }
 
 #[tokio::test]
