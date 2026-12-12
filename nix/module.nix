@@ -285,8 +285,8 @@ in
       ];
 
       services.zigbee2mqtt.package = lib.mkIf cfg.provisioning.sceneReadback (
-        assert lib.assertMsg (pkgs.zigbee2mqtt.version == "2.14.3")
-          "mqtt-controller: the scene readback patch is verified against Zigbee2MQTT 2.14.3";
+        assert lib.assertMsg (lib.elem pkgs.zigbee2mqtt.version [ "2.14.3" "2.14.4" ])
+          "mqtt-controller: the scene readback patch is verified against Zigbee2MQTT 2.14.3 and 2.14.4";
         pkgs.zigbee2mqtt.overrideAttrs (previous: {
           patches = (previous.patches or [ ]) ++ [ ./zigbee2mqtt-scene-readback.patch ];
         })

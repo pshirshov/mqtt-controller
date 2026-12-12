@@ -1,6 +1,6 @@
 # Zigbee2MQTT scene readback patch
 
-`zigbee2mqtt-scene-readback.patch` applies with `patch -p1` to Zigbee2MQTT **2.14.3**, with its pinned Herdsman **11.2.0** and Herdsman Converters **26.125.0** dependencies. It adds only the read-only `bridge/request/device/scene/view` bridge request. Send `{ "probe": true, "transaction": "…" }` to check support without an endpoint lookup or Zigbee traffic. The response has the normal `status: "ok"` and transaction fields, with `data: { "scene_view_version": 1 }`.
+`zigbee2mqtt-scene-readback.patch` applies with `patch -p1` to Zigbee2MQTT **2.14.3** and **2.14.4**, with their respective lockfile-pinned dependencies. It adds only the read-only `bridge/request/device/scene/view` bridge request. Send `{ "probe": true, "transaction": "…" }` to check support without an endpoint lookup or Zigbee traffic. The response has the normal `status: "ok"` and transaction fields, with `data: { "scene_view_version": 1 }`.
 
 The read path checks the addressed device endpoint, requests Enhanced View, and uses standard View only after an explicit unsupported-command response. A matching Scenes `NOT_FOUND` response is the only result that reports `missing`. Normalized XY values are the raw Zigbee u16 coordinates. Expected state projects only configured fields and uses the same cached endpoint color-temperature limits, CIE conversion, and quantization as stock `scene_add`. Standard View reports seconds; the patch converts these to deciseconds and treats an observation outside the u16 decisecond range as unavailable rather than truncating it.
 
@@ -8,7 +8,7 @@ The bridge waits at most two seconds per command (four seconds if standard View 
 
 ## Offline verification
 
-Run in an extracted Zigbee2MQTT 2.14.3 source tree, with `PATCH` set to the absolute path of this repository's patch:
+Run in an extracted source tree of either supported Zigbee2MQTT version, with `PATCH` set to the absolute path of this repository's patch:
 
 ```sh
 patch --dry-run -p1 < "$PATCH"

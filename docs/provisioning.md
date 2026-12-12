@@ -10,7 +10,7 @@ Bulbs also show stored-scene results under their row, keyed by group, endpoint a
 
 ## Scene support and permissions
 
-Enable `smind.services.mqtt-controller.provisioning.sceneReadback` when the same NixOS host runs Zigbee2MQTT 2.14.3. This applies the [read-only bridge patch](../nix/zigbee2mqtt-scene-readback.md). A stock bridge does not return the `Enhanced View Scene` reply to MQTT. Its group/device inventory and optimistic state messages are not evidence of what a bulb stores. An unsupported or unresponsive bridge leaves scene readback unavailable and does not trigger a write.
+Enable `smind.services.mqtt-controller.provisioning.sceneReadback` when the same NixOS host runs Zigbee2MQTT 2.14.3 or 2.14.4. This applies the [read-only bridge patch](../nix/zigbee2mqtt-scene-readback.md). A stock bridge does not return the `Enhanced View Scene` reply to MQTT. Its group/device inventory and optimistic state messages are not evidence of what a bulb stores. An unsupported or unresponsive bridge leaves scene readback unavailable and does not trigger a write.
 
 By default the dashboard is status-only. For a dashboard reachable only by trusted clients, set `smind.services.mqtt-controller.provisioning.trustedNetwork = true` to run jobs without a key. Anyone who can reach the dashboard can then initiate provisioning, so do not expose that listener to untrusted clients. Scene repairs still require a reviewed scan and explicit approval.
 
