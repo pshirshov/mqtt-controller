@@ -484,16 +484,26 @@ async fn request_snapshot(
 }
 
 /// Vite uses content-hashed filenames for all assets except index.html.
-/// Mark index.html as non-cacheable so browsers always fetch the latest
-/// asset references after a deploy.
-async fn cache_control(request: Request, next: middleware::Next) -> Response {
+/// Files served from the Nix store all have mtime = 1 (1970-01-01T00:00:01Z),
+/// so `ServeDir`'s (mtime, size) ETag collides across deploys whenever
+/// `index.html` keeps the same byte length, causing `304 Not Modified` to
+/// serve stale asset references. Disable caching and conditional validation
+/// for `index.html` so browsers always load the current bundle.
+async fn cache_control(mut request: Request, next: middleware::Next) -> Response {
     let path = request.uri().path().to_owned();
+    let is_index = path == "/" || path == "/index.html";
+    if is_index {
+        request.headers_mut().remove(axum::http::header::IF_NONE_MATCH);
+        request.headers_mut().remove(axum::http::header::IF_MODIFIED_SINCE);
+    }
     let mut response = next.run(request).await;
-    if path == "/" || path == "/index.html" {
+    if is_index {
         response.headers_mut().insert(
             axum::http::header::CACHE_CONTROL,
-            axum::http::HeaderValue::from_static("no-cache"),
+            axum::http::HeaderValue::from_static("no-store"),
         );
+        response.headers_mut().remove(axum::http::header::ETAG);
+        response.headers_mut().remove(axum::http::header::LAST_MODIFIED);
     }
     response
 }

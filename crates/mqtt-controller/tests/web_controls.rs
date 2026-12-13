@@ -418,3 +418,56 @@ async fn heartbeats_are_not_blocked_by_a_pending_controller_command() {
     socket.close(None).await.unwrap();
     server.abort();
 }
+
+#[tokio::test]
+async fn index_html_ignores_conditional_validators_and_sends_no_store() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    let (commands, _command_rx) = mpsc::channel(2);
+    let (updates, _) = broadcast::channel(4);
+    let directory = tempfile::tempdir().unwrap();
+    let body = "<html><script src=\"/assets/index-AAAAAAAA.js\"></script></html>";
+    std::fs::write(directory.path().join("index.html"), body).unwrap();
+    let history = HeatingHistory::open(&directory.path().join("history.db"))
+        .await
+        .unwrap();
+    let (address, server) = bind_and_start_web_server(
+        "127.0.0.1:0".parse().unwrap(),
+        commands,
+        updates,
+        directory.path().into(),
+        None,
+        history,
+        None,
+    )
+    .await
+    .unwrap();
+
+    async fn raw_get(address: std::net::SocketAddr, req: &str) -> String {
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        String::from_utf8(buf).unwrap()
+    }
+
+    // First fetch: must return 200 with Cache-Control: no-store and no mtime-based validators
+    // (Nix store files all share mtime=1, so same-length index.html across deploys collides on ETag).
+    let first = raw_get(address, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await;
+    let first_lower = first.to_ascii_lowercase();
+    assert!(first.starts_with("HTTP/1.1 200 OK\r\n"), "first response: {first}");
+    assert!(first_lower.contains("cache-control: no-store"), "missing no-store: {first}");
+    assert!(!first_lower.contains("\r\netag:"), "index.html must not emit mtime ETag: {first}");
+    assert!(!first_lower.contains("\r\nlast-modified:"), "index.html must not emit mtime Last-Modified: {first}");
+
+    // Even if an existing client still holds an old Nix-store ETag / Last-Modified from a
+    // previous deploy (or sends wildcard If-None-Match / future If-Modified-Since),
+    // conditional GET / must still return 200 OK with the new body, never 304.
+    let cond_req = "GET / HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: *\r\nIf-Modified-Since: Fri, 31 Dec 2099 23:59:59 GMT\r\nConnection: close\r\n\r\n";
+    let second = raw_get(address, cond_req).await;
+    assert!(second.starts_with("HTTP/1.1 200 OK\r\n"), "conditional response returned non-200: {second}");
+    assert!(second.ends_with(body), "missing body on conditional GET: {second}");
+
+    server.abort();
+}
