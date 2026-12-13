@@ -3,8 +3,18 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#101c23" />
+    <meta name="theme-color" content="#102022" />
     <title>Home · MQTT Controller</title>
+    <script>
+      (function () {
+        var m = /(?:^|;\s*)mqtt_theme=(light|dark|auto)(?:;|$)/.exec(document.cookie);
+        var pref = m ? m[1] : 'auto';
+        var dark = pref === 'dark' || (pref === 'auto' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+        var theme = dark ? 'dark' : 'light';
+        document.documentElement.dataset.theme = theme;
+        document.documentElement.style.colorScheme = theme;
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

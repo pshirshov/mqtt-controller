@@ -44,6 +44,7 @@ const motion = z.object({
 });
 export const roomSchema = z.object({
   ...tass, name: z.string(), group_name: z.string(), room: z.string(), physically_on: z.boolean(), motion_owned: z.boolean(), motion_enabled: z.boolean(),
+  motion_active_sensors: z.array(z.string()).default([]),
   active_slot: z.string().nullable(), scene_ids: z.array(number.int()), cycle_idx: number.int(),
   target_value: z.discriminatedUnion('kind', [z.object({ kind: z.literal('off') }), z.object({ kind: z.literal('on'), scene_id: number.int(), cycle_idx: number.int() })]).nullish(),
   actual_value: z.enum(['on', 'off']).nullish(), switches: z.array(switchInfo).default([]),
@@ -124,8 +125,43 @@ export const commandSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('ResetPlugSchedule'), device: z.string() }),
   z.object({ kind: z.literal('SetPlugPower'), device: z.string(), on: z.boolean() }),
 ]);
+export const powerMeterReadingSchema = z.object({
+  device: z.string(),
+  power_watts: number.nonnegative().nullable(),
+  energy_kwh: number.nonnegative().nullable(),
+  power_freshness: z.string(),
+  energy_freshness: z.string(),
+});
+export const actionDtoSchema = z.object({
+  target: z.string(),
+  target_kind: z.string(),
+  payload_json: z.string(),
+});
+export const eventLogSchema = z.object({
+  type: z.literal('EventLog'),
+  seq: timestamp,
+  timestamp_epoch_ms: timestamp,
+  event_summary: z.string(),
+  decisions: z.array(z.string()).default([]),
+  actions_emitted: z.array(actionDtoSchema).default([]),
+  involved_entities: z.array(z.string()).default([]),
+});
+export const logEntrySchema = z.object({
+  id: number.int(),
+  timestamp_epoch_ms: timestamp,
+  event_summary: z.string(),
+  decisions: z.array(z.string()).default([]),
+  actions_emitted: z.array(actionDtoSchema).default([]),
+});
+export const entityLogSchema = z.object({
+  type: z.literal('EntityLog'),
+  entity: z.string(),
+  entries: z.array(logEntrySchema),
+  has_more: z.boolean(),
+});
 export const snapshotSchema = z.object({
-  type: z.literal('StateSnapshot'), rooms: z.array(roomSchema), plugs: z.array(plugSchema),
+  type: z.literal('StateSnapshot'), heat_pump_meter: powerMeterReadingSchema.nullish(),
+  rooms: z.array(roomSchema), plugs: z.array(plugSchema),
   heating_zones: z.array(heatingSchema).default([]), lights: z.array(lightSchema).default([]), timestamp_epoch_ms: timestamp,
 });
 const entitySchema = z.discriminatedUnion('kind', [
@@ -148,8 +184,7 @@ export const heatingEnergyHistorySchema = z.object({
   points: z.array(z.object({
     timestamp_epoch_ms: timestamp,
     relays: z.array(z.object({ zone: z.string(), device: z.string(), on: z.boolean().nullable(), freshness: z.string() })),
-    heat_pump: z.object({ device: z.string(), power_watts: number.nonnegative().nullable(), energy_kwh: number.nonnegative().nullable(),
-      power_freshness: z.string(), energy_freshness: z.string() }).nullable(),
+    heat_pump: powerMeterReadingSchema.nullable(),
   })),
   error: z.string().nullable(),
 });
@@ -157,8 +192,9 @@ export const serverSchema = z.union([
   snapshotSchema, entitySchema, historySchema, plugPowerHistorySchema, heatingEnergyHistorySchema,
   z.object({ type: z.literal('CommandResult'), request_id: z.string(), error: z.string().nullable() }),
   z.object({ type: z.literal('Pong'), nonce: z.string(), client_ts_ms: timestamp, server_ts_ms: timestamp }),
-  z.object({ type: z.literal('EventLog') }), z.object({ type: z.literal('EntityLog') }), z.object({ type: z.literal('Topology') }),
+  eventLogSchema, entityLogSchema, z.object({ type: z.literal('Topology') }),
 ]);
+export type SwitchInfo = z.infer<typeof switchInfo>;
 export type Room = z.infer<typeof roomSchema>;
 export type Plug = z.infer<typeof plugSchema>;
 export type Light = z.infer<typeof lightSchema>;
@@ -182,6 +218,11 @@ export type ValveHistory = z.infer<typeof historySchema>;
 export type PlugPowerHistory = z.infer<typeof plugPowerHistorySchema>;
 export type HeatingEnergyHistory = z.infer<typeof heatingEnergyHistorySchema>;
 export type HeatingEnergyPoint = HeatingEnergyHistory['points'][number];
+export type PowerMeterReading = z.infer<typeof powerMeterReadingSchema>;
+export type ActionDto = z.infer<typeof actionDtoSchema>;
+export type EventLogEntry = z.infer<typeof eventLogSchema>;
+export type LogEntry = z.infer<typeof logEntrySchema>;
+export type EntityLogMessage = z.infer<typeof entityLogSchema>;
 export type Snapshot = z.infer<typeof snapshotSchema>;
 export type ServerMessage = z.infer<typeof serverSchema>;
 export type ControlCommand = z.infer<typeof commandSchema>;
@@ -191,4 +232,5 @@ export type ClientMessage =
   | { type: 'Command'; request_id: string; command: ControlCommand }
   | { type: 'GetValveHistory'; request_id: string; device: string }
   | { type: 'GetPlugPowerHistory'; request_id: string; device: string }
-  | { type: 'GetHeatingEnergyHistory'; request_id: string };
+  | { type: 'GetHeatingEnergyHistory'; request_id: string }
+  | { type: 'GetEntityLog'; entity: string; before_ts_ms?: number; limit?: number };

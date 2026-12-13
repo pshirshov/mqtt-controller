@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { createPortal } from 'react-dom';
-import type { PlugPowerHistory, ValveHistory } from './protocol';
+import type { HeatingEnergyHistory, PlugPowerHistory, ValveHistory } from './protocol';
 import { label, temperature, valveTarget } from './format';
 import { MAX_SAMPLE_GAP_MS, type RelayHistory } from './energy';
 
@@ -12,7 +12,10 @@ const TOP = 12;
 export function sensorColor(device: string): string {
   let hash = 0;
   for (const character of device) hash = (hash * 31 + character.charCodeAt(0)) | 0;
-  return `hsl(${Math.abs(hash) % 360} 48% 48%)`;
+  const step = Math.abs(hash);
+  const hue = Math.round((step * 137.508) % 360);
+  const lightness = 42 + (step % 3) * 5;
+  return `hsl(${hue} 70% ${lightness}%)`;
 }
 
 interface Timestamped { timestamp_epoch_ms: number }
@@ -302,5 +305,171 @@ export function RelayHistoryChart({ history, device }: { history: RelayHistory; 
           <td>{new Date(point.timestamp_epoch_ms).toLocaleTimeString()}</td><td>{point.on === null ? 'Unknown' : point.on ? 'On' : 'Off'}</td><td>{point.freshness}</td>
         </tr>)}</tbody></table></div>}
     </details>
+  </div>;
+}
+
+export function MiniSparkline({ points, active }: { points: PlugPowerHistory['points']; active: boolean }) {
+  const path = useMemo(() => {
+    const fresh = points.filter(point => point.freshness === 'fresh' && point.power_watts !== null);
+    if (fresh.length < 2) return null;
+    const maxBins = 48;
+    const step = Math.max(1, Math.floor(fresh.length / maxBins));
+    const sampled: number[] = [];
+    for (let i = 0; i < fresh.length; i += step) sampled.push(fresh[i]!.power_watts!);
+    if (sampled[sampled.length - 1] !== fresh[fresh.length - 1]!.power_watts!) sampled.push(fresh[fresh.length - 1]!.power_watts!);
+    const maxW = Math.max(10, ...sampled);
+    const w = 92;
+    const h = 28;
+    const coords = sampled.map((watts, idx) => {
+      const px = (2 + (idx / Math.max(1, sampled.length - 1)) * (w - 4)).toFixed(1);
+      const py = (h - 3 - (watts / maxW) * (h - 6)).toFixed(1);
+      return `${px},${py}`;
+    });
+    return { line: coords.join(' '), area: `2,${h - 3} ${coords.join(' ')} ${w - 2},${h - 3}` };
+  }, [points]);
+  if (path === null) {
+    return <svg className="mini-spark" viewBox="0 0 92 28" width="92" height="28" aria-hidden="true">
+      <line x1="2" y1="24" x2="90" y2="24" stroke="var(--border-strong)" strokeDasharray="2 3" />
+    </svg>;
+  }
+  const stroke = active ? 'var(--accent)' : 'var(--muted)';
+  return <svg className="mini-spark" viewBox="0 0 92 28" width="92" height="28" aria-hidden="true">
+    <polygon points={path.area} fill={stroke} opacity="0.14" />
+    <polyline fill="none" stroke={stroke} strokeWidth="1.7" strokeLinejoin="round" strokeLinecap="round" points={path.line} />
+  </svg>;
+}
+
+const SWIMLANE_COLORS = ['var(--blue)', 'var(--amber)', 'var(--purple)', 'var(--ok)'] as const;
+
+export function AlignedHeatingChart({ history, pump, relays }: {
+  history: HeatingEnergyHistory;
+  pump: { device: string; points: { timestamp_epoch_ms: number; power_watts: number | null; freshness: string }[] } | null;
+  relays: { zone: string; device: string; history: RelayHistory }[];
+}) {
+  const container = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState(960);
+  useEffect(() => {
+    const element = container.current;
+    if (element === null) return;
+    const observer = new ResizeObserver(entries => {
+      const entry = entries[0];
+      if (entry !== undefined && entry.contentRect.width > 0) setWidth(Math.max(320, entry.contentRect.width));
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+
+  const leftPad = Math.min(104, Math.max(72, width * 0.12));
+  const rightPad = width - 16;
+  const hpTop = 18;
+  const hpBottom = 148;
+  const laneStart = hpBottom + 20;
+  const laneHeight = 18;
+  const laneGap = 12;
+  const totalHeight = laneStart + Math.max(1, relays.length) * (laneHeight + laneGap) + 22;
+
+  const [hoverTs, setHoverTs] = useState<number | null>(null);
+  const [pointer, setPointer] = useState<PointerPosition | null>(null);
+
+  const span = Math.max(1, history.to_epoch_ms - history.from_epoch_ms);
+  const x = (timestamp: number) => leftPad + ((timestamp - history.from_epoch_ms) / span) * (rightPad - leftPad);
+
+  const chart = useMemo(() => {
+    const hpPoints = pump?.points ?? [];
+    const freshWatts = hpPoints.filter(p => p.freshness === 'fresh' && p.power_watts !== null).map(p => p.power_watts!);
+    const maxWatts = freshWatts.length === 0 ? 1000 : Math.max(500, Math.ceil((Math.max(...freshWatts) * 1.1) / 100) * 100);
+    const yHp = (watts: number) => hpBottom - (watts / maxWatts) * (hpBottom - hpTop);
+    const linePath = chartSegments(hpPoints, p => (p.freshness === 'fresh' ? p.power_watts : null), x, yHp, false);
+    // Build shaded area segments for contiguous runs
+    let areaPath = '';
+    let run: { px: number; py: number }[] = [];
+    const flushRun = () => {
+      if (run.length >= 2) {
+        areaPath += `M${run[0]!.px.toFixed(1)},${hpBottom} ` + run.map(pt => `L${pt.px.toFixed(1)},${pt.py.toFixed(1)}`).join(' ')
+          + ` L${run[run.length - 1]!.px.toFixed(1)},${hpBottom} Z `;
+      }
+      run = [];
+    };
+    let prevTs: number | null = null;
+    for (const pt of hpPoints) {
+      if (pt.freshness !== 'fresh' || pt.power_watts === null) {
+        flushRun(); prevTs = null; continue;
+      }
+      if (prevTs !== null && pt.timestamp_epoch_ms - prevTs > MAX_SAMPLE_GAP_MS) flushRun();
+      run.push({ px: x(pt.timestamp_epoch_ms), py: yHp(pt.power_watts) });
+      prevTs = pt.timestamp_epoch_ms;
+    }
+    flushRun();
+    return { maxWatts, yHp, linePath, areaPath };
+  }, [pump, history.from_epoch_ms, history.to_epoch_ms, leftPad, rightPad]);
+
+  const selected = nearest(history.points, hoverTs);
+  const formatTime = (ts: number) => new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const timestampAt = (clientX: number, bounds: DOMRect) => {
+    const fraction = Math.max(0, Math.min(1, ((clientX - bounds.left) / bounds.width * width - leftPad) / Math.max(1, rightPad - leftPad)));
+    return history.from_epoch_ms + fraction * span;
+  };
+
+  return <div className="history-chart aligned-heating-chart" ref={container}>
+    <svg viewBox={`0 0 ${width} ${totalHeight}`} role="img" aria-label="Aligned heat pump power and zone relay swimlanes for the last 24 hours"
+      onPointerMove={event => {
+        setPointer({ x: event.clientX, y: event.clientY });
+        setHoverTs(timestampAt(event.clientX, event.currentTarget.getBoundingClientRect()));
+      }}
+      onPointerLeave={() => { setHoverTs(null); setPointer(null); }}>
+      {[0, chart.maxWatts / 2, chart.maxWatts].map(watts => (
+        <g key={watts}>
+          <line className="chart-grid" x1={leftPad} y1={chart.yHp(watts)} x2={rightPad} y2={chart.yHp(watts)} />
+          <text className="chart-label" x={leftPad - 8} y={chart.yHp(watts) + 4} textAnchor="end">
+            {watts === 0 ? '0 W' : watts >= 1000 ? `${(watts / 1000).toFixed(1)} kW` : `${Math.round(watts)} W`}
+          </text>
+        </g>
+      ))}
+      {relays.map((relay, index) => {
+        const color = SWIMLANE_COLORS[index % SWIMLANE_COLORS.length]!;
+        return relay.history.active.map(interval => (
+          <rect key={`${relay.zone}-${interval.from}`} x={x(interval.from)} y={hpTop}
+            width={Math.max(2, x(interval.to) - x(interval.from))} height={hpBottom - hpTop}
+            fill={color} opacity="0.11" pointerEvents="none" />
+        ));
+      })}
+      {chart.areaPath !== '' && <path d={chart.areaPath} fill="var(--accent)" opacity="0.14" pointerEvents="none" />}
+      {chart.linePath !== '' && <path d={chart.linePath} fill="none" stroke="var(--accent)" strokeWidth="2.1" strokeLinejoin="round" strokeLinecap="round" />}
+
+      {relays.map((relay, index) => {
+        const yLane = laneStart + index * (laneHeight + laneGap);
+        const color = SWIMLANE_COLORS[index % SWIMLANE_COLORS.length]!;
+        return <g key={relay.zone}>
+          <text x={leftPad - 8} y={yLane + 13} textAnchor="end" fontSize="11.5" fontWeight="700" fill={color}>{label(relay.zone)}</text>
+          <rect x={leftPad} y={yLane} width={Math.max(0, rightPad - leftPad)} height={laneHeight} rx="4" fill="var(--surface-3)" />
+          {relay.history.active.map(interval => (
+            <rect key={interval.from} x={x(interval.from)} y={yLane}
+              width={Math.max(3, x(interval.to) - x(interval.from))} height={laneHeight} rx="3" fill={color} />
+          ))}
+        </g>;
+      })}
+
+      {[-24, -18, -12, -6, 0].map(hours => (
+        <text key={hours} className="chart-label" x={x(history.to_epoch_ms + hours * 3600_000)} y={totalHeight - 5}
+          textAnchor={hours === -24 ? 'start' : hours === 0 ? 'end' : 'middle'}>
+          {hours === 0 ? 'Now' : `${hours}h`}
+        </text>
+      ))}
+      {selected !== undefined && <line className="chart-cursor" x1={x(selected.timestamp_epoch_ms)} x2={x(selected.timestamp_epoch_ms)} y1={hpTop} y2={totalHeight - 20} />}
+    </svg>
+    {selected !== undefined && <ChartTooltip position={pointer}>
+      <strong>Heating · {formatTime(selected.timestamp_epoch_ms)}</strong>
+      <dl>
+        <dt>Heat pump</dt>
+        <dd>{selected.heat_pump?.power_watts == null ? '—' : `${selected.heat_pump.power_watts.toFixed(0)} W`}</dd>
+        {relays.map(relay => {
+          const reading = selected.relays.find(r => r.zone === relay.zone && r.device === relay.device);
+          return <Fragment key={relay.zone}>
+            <dt>{label(relay.zone)}</dt>
+            <dd>{reading == null || reading.on === null ? 'Unknown' : reading.on ? 'ON' : 'Off'}</dd>
+          </Fragment>;
+        })}
+      </dl>
+    </ChartTooltip>}
   </div>;
 }

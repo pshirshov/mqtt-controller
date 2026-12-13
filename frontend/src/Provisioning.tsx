@@ -25,6 +25,41 @@ const metrics = [
 const statusApi = '/api/provisioning';
 const refreshMs = 2000;
 
+export interface ProvisioningSummary {
+  total: number;
+  matched: number;
+  unverified: number;
+  attention: number;
+  phase: Snapshot['provisioning']['phase'];
+  available: boolean;
+}
+
+export function summarizeProvisioning(snapshot: Snapshot): ProvisioningSummary {
+  const data = snapshot.provisioning;
+  const reconciliationFinished = data.reconciliation_finished_at != null;
+  const { rows } = collectResults(data);
+  return {
+    total: rows.length,
+    matched: rows.filter(row => inResult(row, 'ok', reconciliationFinished)).length,
+    unverified: rows.filter(row => inResult(row, 'sent_unverified', reconciliationFinished)).length,
+    attention: rows.filter(row => inResult(row, 'attention', reconciliationFinished)).length,
+    phase: data.phase,
+    available: true,
+  };
+}
+
+export async function fetchProvisioningSummary(signal?: AbortSignal): Promise<ProvisioningSummary | null> {
+  try {
+    const response = await fetch(statusApi, { signal, cache: 'no-store' });
+    if (!response.ok) return null;
+    const parsed = snapshotSchema.safeParse(await response.json());
+    if (!parsed.success) return null;
+    return summarizeProvisioning(parsed.data);
+  } catch {
+    return null;
+  }
+}
+
 function sceneDescription(fields: SceneFields | null | undefined): string {
   if (fields == null) return '—';
   return [fields.state, fields.brightness == null ? null : `level ${fields.brightness}`,
@@ -152,7 +187,7 @@ function DeviceResultsRow({ row, expanded, toggle, selection, reconciliationFini
   </>;
 }
 
-export function Provisioning() {
+export function Provisioning({ onSummary }: { onSummary?: (summary: ProvisioningSummary) => void }) {
   const [loaded, setLoaded] = useState<{ snapshot: Snapshot; revision: number } | null>(null);
   const [revision, setRevision] = useState(0);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -165,11 +200,24 @@ export function Provisioning() {
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
   const search = useRef<HTMLInputElement>(null);
   const dialog = useRef<HTMLDialogElement>(null);
+  const summaryCallback = useRef(onSummary);
+  summaryCallback.current = onSummary;
 
   useEffect(() => {
     const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let inFlight = false;
+
+    function schedule() {
+      clearTimeout(timer);
+      if (controller.signal.aborted || document.hidden) return;
+      timer = setTimeout(() => { void refresh(); }, refreshMs);
+    }
+
     async function refresh() {
+      if (controller.signal.aborted || document.hidden || inFlight) return;
+      inFlight = true;
+      clearTimeout(timer);
       try {
         const response = await fetch(statusApi, { signal: controller.signal, cache: 'no-store' });
         if (response.status === 404) throw new Error('Provisioning is not enabled.');
@@ -181,14 +229,26 @@ export function Provisioning() {
         setLoaded({ snapshot: parsed.data, revision });
         setLoadError(null);
         setSelection(old => old?.review === review && phase === 'idle' ? old : null);
+        summaryCallback.current?.(summarizeProvisioning(parsed.data));
       } catch (error) {
         if (!controller.signal.aborted) setLoadError(error instanceof Error ? error.message : 'Provisioning status is unavailable.');
       } finally {
-        if (!controller.signal.aborted) timer = setTimeout(refresh, refreshMs);
+        inFlight = false;
+        schedule();
       }
     }
-    void refresh();
-    return () => { controller.abort(); clearTimeout(timer); };
+
+    const onVisibility = () => {
+      if (document.hidden) clearTimeout(timer);
+      else void refresh();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    if (!document.hidden) void refresh();
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, [revision]);
 
   const snapshot = loaded?.snapshot;
@@ -257,9 +317,7 @@ export function Provisioning() {
   function preset(result: string) { setFilters({ query: '', room: '', kind: '', result }); }
   function clearFilters() { preset(''); search.current?.focus(); }
 
-  return <>
-    <header className="page-header"><div><p className="eyebrow">MAINTENANCE</p><h1>Provisioning</h1>
-      <p className="page-subtitle">See how device settings and stored scenes compare with your Nix configuration.</p></div></header>
+  return <div className="provisioning-view">
     {loadError !== null && <p className="connection-banner" role="alert">{loadError}</p>}
     {data === undefined && loadError === null && <p className="provisioning-status" role="status">Loading provisioning status…</p>}
     {data !== undefined && <>
@@ -368,5 +426,5 @@ export function Provisioning() {
           onClick={() => { dialog.current?.close(); void submit('repair'); }}>
           Apply {selected.length} {selected.length === 1 ? 'repair' : 'repairs'}</button></div>
     </dialog>
-  </>;
+  </div>;
 }

@@ -304,4 +304,78 @@ describe('dashboard state and commands', () => {
     expect(history.data!.estimated_energy_kwh).toBe(estimated_energy_kwh);
     client.destroy();
   });
+
+  it('parses heat_pump_meter when present on StateSnapshot and defaults to null when omitted', () => {
+    const { client, socket } = setup();
+    expect(client.getSnapshot().heatPumpMeter).toBeNull();
+    const meter = {
+      device: 'nodon-mtr-heat-pump', power_watts: 144.5, energy_kwh: 1234.5,
+      power_freshness: 'fresh', energy_freshness: 'fresh',
+    };
+    socket.receive({ ...fixture, heat_pump_meter: meter });
+    expect(client.getSnapshot().heatPumpMeter).toEqual(meter);
+    client.destroy();
+  });
+
+  it('streams EventLog entries newest-first and deduplicates by sequence number', () => {
+    const { client, socket } = setup();
+    const first = {
+      type: 'EventLog', seq: 10, timestamp_epoch_ms: 1700000001000,
+      event_summary: 'tap press on hue-ts-kitchen',
+      decisions: ['kitchen: recall scene 1'],
+      actions_emitted: [{ target: 'hue-lz-kitchen', target_kind: 'group', payload_json: '{"scene_recall":1}' }],
+      involved_entities: ['kitchen', 'hue-lz-kitchen'],
+    };
+    const second = {
+      type: 'EventLog', seq: 11, timestamp_epoch_ms: 1700000002000,
+      event_summary: 'motion clear on hue-ms-ensuite',
+      decisions: [], actions_emitted: [],
+    };
+    socket.receive(first);
+    socket.receive(second);
+    socket.receive(first);
+    const events = client.getSnapshot().recentEvents;
+    expect(events.map(e => e.seq)).toEqual([10, 11]);
+    expect(events[1]!.involved_entities).toEqual([]);
+    client.destroy();
+  });
+
+  it('requests, paginates, and times out per-entity decision logs', () => {
+    const { client, socket, runtime } = setup();
+    client.loadEntityLog('ensuite', { limit: 20 });
+    expect(socket.sent.at(-1)).toEqual({ type: 'GetEntityLog', entity: 'ensuite', limit: 20 });
+    expect(client.getSnapshot().entityLogs.get('ensuite')!.loading).toBe(true);
+
+    socket.receive({
+      type: 'EntityLog', entity: 'ensuite', has_more: true,
+      entries: [
+        { id: 5, timestamp_epoch_ms: 1700000005000, event_summary: 'newest', decisions: ['d1'], actions_emitted: [] },
+        { id: 4, timestamp_epoch_ms: 1700000004000, event_summary: 'older', decisions: [], actions_emitted: [] },
+      ],
+    });
+    const firstPage = client.getSnapshot().entityLogs.get('ensuite')!;
+    expect(firstPage.loading).toBe(false);
+    expect(firstPage.hasMore).toBe(true);
+    expect(firstPage.entries.map(e => e.id)).toEqual([5, 4]);
+
+    client.loadEntityLog('ensuite', { beforeTsMs: 1700000004000, limit: 20 });
+    expect(socket.sent.at(-1)).toEqual({ type: 'GetEntityLog', entity: 'ensuite', before_ts_ms: 1700000004000, limit: 20 });
+    socket.receive({
+      type: 'EntityLog', entity: 'ensuite', has_more: false,
+      entries: [
+        { id: 4, timestamp_epoch_ms: 1700000004000, event_summary: 'older', decisions: [], actions_emitted: [] },
+        { id: 3, timestamp_epoch_ms: 1700000003000, event_summary: 'oldest', decisions: [], actions_emitted: [] },
+      ],
+    });
+    const merged = client.getSnapshot().entityLogs.get('ensuite')!;
+    expect(merged.hasMore).toBe(false);
+    expect(merged.entries.map(e => e.id)).toEqual([5, 4, 3]);
+
+    client.loadEntityLog('kitchen');
+    runtime.advance(10_000);
+    expect(client.getSnapshot().entityLogs.get('kitchen')!.loading).toBe(false);
+    expect(client.getSnapshot().entityLogs.get('kitchen')!.error).toContain('timed out');
+    client.destroy();
+    expect(runtime.timers.size).toBe(0);
+  });
 });

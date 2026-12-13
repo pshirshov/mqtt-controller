@@ -1,23 +1,32 @@
 import { ConnectionManager, type Health, type Runtime } from './connection';
-import type { ControlCommand, HeatingEnergyHistory, HeatingZone, Light, Plug, PlugPowerHistory, Room, ServerMessage, ValveHistory } from './protocol';
+import type {
+  ControlCommand, EventLogEntry, HeatingEnergyHistory, HeatingZone, Light, LogEntry, Plug,
+  PlugPowerHistory, PowerMeterReading, Room, ServerMessage, ValveHistory,
+} from './protocol';
 
 export interface Timed<T> { value: T; receivedAt: number }
 export type CommandStatus =
   | { state: 'pending' | 'accepted'; message: string; command: ControlCommand; confirmed: boolean }
   | { state: 'error'; message: string };
 export interface HistoryStatus<T = ValveHistory> { loading: boolean; data: T | null; error: string | null }
+export interface EntityLogStatus { loading: boolean; entries: LogEntry[]; hasMore: boolean; error: string | null }
 export interface DashboardState {
   health: Health; ready: boolean; receivedAt: number | null;
+  heatPumpMeter: PowerMeterReading | null;
   rooms: Timed<Room>[]; plugs: Timed<Plug>[]; lights: Timed<Light>[]; heating: Timed<HeatingZone>[];
   commands: ReadonlyMap<string, CommandStatus>; histories: ReadonlyMap<string, HistoryStatus>;
   plugHistories: ReadonlyMap<string, HistoryStatus<PlugPowerHistory>>;
   heatingEnergy: HistoryStatus<HeatingEnergyHistory>;
+  recentEvents: EventLogEntry[];
+  entityLogs: ReadonlyMap<string, EntityLogStatus>;
 }
 type HistoryRequest = { kind: 'valve' | 'plug'; device: string } | { kind: 'heatingEnergy' };
 interface AnyHistoryStatus { loading: boolean; data: ValveHistory | PlugPowerHistory | HeatingEnergyHistory | null; error: string | null }
 const COMMAND_TIMEOUT_MS = 8_000;
 const HISTORY_TIMEOUT_MS = 10_000;
+const ENTITY_LOG_TIMEOUT_MS = 10_000;
 const HISTORY_CONCURRENCY = 2;
+const MAX_RECENT_EVENTS = 100;
 const SETTINGS_COMMANDS: ReadonlySet<ControlCommand['kind']> = new Set([
   'SetMotionEnabled', 'SetHeatDemandEnabled', 'StartValveBoost', 'SetValveBoostTarget', 'CancelValveBoost',
   'SetValveSchedule', 'ResetValveSchedule', 'SetRoomSchedule', 'ResetRoomSchedule', 'SetMotionSchedule', 'ResetMotionSchedule',
@@ -30,6 +39,7 @@ export class DashboardClient {
   private readonly subscribers = new Set<() => void>();
   private readonly pendingCommands = new Map<string, { key: string; timer: number }>();
   private readonly pendingHistories = new Map<string, HistoryRequest & { timer: number }>();
+  private readonly pendingEntityLogs = new Map<string, { append: boolean; timer: number }>();
   private historyQueue: HistoryRequest[] = [];
   private destroyed = false;
 
@@ -37,9 +47,10 @@ export class DashboardClient {
     this.connection = new ConnectionManager(runtime,
       health => this.healthChanged(health), message => this.receive(message), () => this.resync());
     this.state = {
-      health: this.connection.stats(), ready: false, receivedAt: null,
+      health: this.connection.stats(), ready: false, receivedAt: null, heatPumpMeter: null,
       rooms: [], plugs: [], lights: [], heating: [], commands: new Map(), histories: new Map(), plugHistories: new Map(),
       heatingEnergy: { loading: false, data: null, error: null },
+      recentEvents: [], entityLogs: new Map(),
     };
   }
   getSnapshot = (): DashboardState => this.state;
@@ -49,8 +60,10 @@ export class DashboardClient {
     this.destroyed = true;
     for (const command of this.pendingCommands.values()) this.runtime.cancel(command.timer);
     for (const history of this.pendingHistories.values()) this.runtime.cancel(history.timer);
+    for (const pending of this.pendingEntityLogs.values()) this.runtime.cancel(pending.timer);
     this.pendingCommands.clear();
     this.pendingHistories.clear();
+    this.pendingEntityLogs.clear();
     this.subscribers.clear();
     this.connection.destroy();
   }
@@ -84,6 +97,63 @@ export class DashboardClient {
   }
 
   loadHeatingEnergy(): void { this.queueHistory({ kind: 'heatingEnergy' }); }
+
+  loadEntityLog(entity: string, options?: { beforeTsMs?: number; limit?: number }): void {
+    if (this.destroyed) return;
+    const existing = this.state.entityLogs.get(entity);
+    if (!this.state.ready) {
+      this.entityLogStatus(entity, {
+        loading: false,
+        entries: existing?.entries ?? [],
+        hasMore: existing?.hasMore ?? false,
+        error: 'Waiting for connection',
+      });
+      return;
+    }
+    const prevPending = this.pendingEntityLogs.get(entity);
+    if (prevPending !== undefined) this.runtime.cancel(prevPending.timer);
+    const append = options?.beforeTsMs !== undefined;
+    const timer = this.runtime.later(() => {
+      this.pendingEntityLogs.delete(entity);
+      const current = this.state.entityLogs.get(entity);
+      this.entityLogStatus(entity, {
+        loading: false,
+        entries: current?.entries ?? [],
+        hasMore: current?.hasMore ?? false,
+        error: 'Entity log request timed out. Try again.',
+      });
+    }, ENTITY_LOG_TIMEOUT_MS);
+    this.pendingEntityLogs.set(entity, { append, timer });
+    this.entityLogStatus(entity, {
+      loading: true,
+      entries: existing?.entries ?? [],
+      hasMore: existing?.hasMore ?? false,
+      error: null,
+    });
+    try {
+      this.connection.send({
+        type: 'GetEntityLog',
+        entity,
+        ...(options?.beforeTsMs !== undefined ? { before_ts_ms: options.beforeTsMs } : {}),
+        ...(options?.limit !== undefined ? { limit: options.limit } : {}),
+      });
+    } catch {
+      this.runtime.cancel(timer);
+      this.pendingEntityLogs.delete(entity);
+      this.entityLogStatus(entity, {
+        loading: false,
+        entries: existing?.entries ?? [],
+        hasMore: existing?.hasMore ?? false,
+        error: 'Could not request entity log. Try again when connected.',
+      });
+    }
+  }
+
+  private entityLogStatus(entity: string, status: EntityLogStatus): void {
+    const entityLogs = new Map(this.state.entityLogs);
+    entityLogs.set(entity, status);
+    this.publish({ entityLogs });
+  }
 
   private existingHistory(request: HistoryRequest): AnyHistoryStatus | undefined {
     if (request.kind === 'heatingEnergy') return this.state.heatingEnergy;
@@ -126,6 +196,17 @@ export class DashboardClient {
         this.historyStatus(request, { loading: false, data: existing === undefined ? null : existing.data, error: 'Waiting for connection' });
       }
       this.historyQueue = [];
+      for (const [entity, pending] of this.pendingEntityLogs) {
+        this.runtime.cancel(pending.timer);
+        const existing = this.state.entityLogs.get(entity);
+        this.entityLogStatus(entity, {
+          loading: false,
+          entries: existing?.entries ?? [],
+          hasMore: existing?.hasMore ?? false,
+          error: 'Entity log will refresh when the connection recovers.',
+        });
+      }
+      this.pendingEntityLogs.clear();
     }
     this.publish({ health, ready: alive && this.state.ready });
   }
@@ -251,7 +332,7 @@ export class DashboardClient {
     switch (message.type) {
       case 'StateSnapshot':
         this.publish({
-          ready: true, receivedAt,
+          ready: true, receivedAt, heatPumpMeter: message.heat_pump_meter ?? null,
           rooms: message.rooms.map(value => ({ value, receivedAt })), plugs: message.plugs.map(value => ({ value, receivedAt })),
           lights: message.lights.map(value => ({ value, receivedAt })), heating: message.heating_zones.map(value => ({ value, receivedAt })),
           commands: this.confirmTargets(message.rooms, message.plugs, message.heating_zones),
@@ -306,7 +387,31 @@ export class DashboardClient {
         this.pumpHistory();
         break;
       }
-      case 'Pong': case 'EventLog': case 'EntityLog': case 'Topology': break;
+      case 'EventLog': {
+        const filtered = this.state.recentEvents.filter(entry => entry.seq !== message.seq);
+        const recentEvents = [message, ...filtered].slice(0, MAX_RECENT_EVENTS);
+        this.publish({ recentEvents });
+        break;
+      }
+      case 'EntityLog': {
+        const pending = this.pendingEntityLogs.get(message.entity);
+        if (pending !== undefined) {
+          this.runtime.cancel(pending.timer);
+          this.pendingEntityLogs.delete(message.entity);
+        }
+        const existing = this.state.entityLogs.get(message.entity);
+        const entries = pending?.append && existing !== undefined
+          ? [...existing.entries, ...message.entries.filter(item => !existing.entries.some(old => old.id === item.id))]
+          : message.entries;
+        this.entityLogStatus(message.entity, {
+          loading: false,
+          entries,
+          hasMore: message.has_more,
+          error: null,
+        });
+        break;
+      }
+      case 'Pong': case 'Topology': break;
     }
   }
 }
