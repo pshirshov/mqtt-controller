@@ -205,6 +205,7 @@ export function HeatingView({
   onSearchChange,
   client,
   onOpenLog,
+  onOpenSchedules,
 }: {
   zones: Timed<HeatingZone>[];
   histories: ReadonlyMap<string, HistoryStatus>;
@@ -213,6 +214,7 @@ export function HeatingView({
   onSearchChange: (value: string) => void;
   client: DashboardClient;
   onOpenLog: (entity: string, title: string) => void;
+  onOpenSchedules: () => void;
 }) {
   const state = useSyncExternalStore(client.subscribe, client.getSnapshot);
   const query = search.trim().toLowerCase();
@@ -266,6 +268,13 @@ export function HeatingView({
             Min battery {minBatt}%
           </span>
         )}
+        <a
+          href="#schedules"
+          className="schedules-link"
+          onClick={event => { event.preventDefault(); onOpenSchedules(); }}
+        >
+          View all schedules →
+        </a>
       </div>
     </div>
 

@@ -3,7 +3,7 @@ import { label } from './format';
 import type { ProvisioningSummary } from './Provisioning';
 import type { DashboardState } from './store';
 
-export type NavPage = 'overview' | 'lights' | 'plugs' | 'heating' | 'energy/plugs' | 'energy/heating' | 'provisioning';
+export type NavPage = 'overview' | 'lights' | 'plugs' | 'heating' | 'schedules' | 'energy/plugs' | 'energy/heating' | 'provisioning';
 
 function normalizeRoomKey(name: string): string {
   return label(name).trim().toLowerCase();

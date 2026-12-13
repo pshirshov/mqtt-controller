@@ -7,6 +7,7 @@ import { LightsView } from './LightsView';
 import { Overview, type NavPage } from './Overview';
 import { PlugsView } from './PlugsView';
 import { fetchProvisioningSummary, Provisioning, type ProvisioningSummary } from './Provisioning';
+import { SchedulesView } from './SchedulesView';
 import { heatPumpHistory, totalPlugEnergyKwh } from './energy';
 import { label } from './format';
 import { DashboardClient } from './store';
@@ -19,6 +20,7 @@ function currentPage(): NavPage {
     || hash === 'lights'
     || hash === 'plugs'
     || hash === 'heating'
+    || hash === 'schedules'
     || hash === 'energy/plugs'
     || hash === 'energy/heating'
     || hash === 'provisioning'
@@ -93,7 +95,7 @@ export function App({ client }: { client: DashboardClient }) {
   // Load 24h histories relevant to the active view (and Overview KPIs)
   useEffect(() => {
     if (!state.ready) return;
-    if (page === 'lights' || page === 'provisioning') return;
+    if (page === 'lights' || page === 'schedules' || page === 'provisioning') return;
 
     const refresh = () => {
       if (page === 'overview') {
@@ -146,6 +148,17 @@ export function App({ client }: { client: DashboardClient }) {
   const onPlugs = state.plugs.filter(p => p.value.actual_value?.on === true).length;
   const totalValves = state.heating.reduce((sum, z) => sum + z.value.trvs.length, 0);
   const demandZones = state.heating.filter(z => z.value.target_value === 'heating').length;
+  const scheduledLightGroups = state.rooms.filter(
+    r => r.value.schedule.slots.length > 0
+      || r.value.motion_rules.length > 0
+      || r.value.timed_actions.length > 0,
+  ).length;
+  const scheduledPlugCount = state.plugs.filter(
+    p => p.value.schedule.timed_actions.length > 0
+      || p.value.kill_switch_rules.length > 0
+      || p.value.schedule.kill_switch != null,
+  ).length;
+  const scheduledTotal = totalValves + scheduledLightGroups + scheduledPlugCount;
   const plugEnergyKwh = totalPlugEnergyKwh(state.plugs, state.plugHistories);
   const hpHist = state.heatingEnergy.data !== null ? heatPumpHistory(state.heatingEnergy.data) : null;
   const hpEnergyKwh = hpHist?.consumed_energy_kwh ?? null;
@@ -185,6 +198,13 @@ export function App({ client }: { client: DashboardClient }) {
         ? 'Connecting to your home…'
         : `${demandZones} zones requesting heat · ${totalValves} radiator valves`,
     },
+    schedules: {
+      eyebrow: 'HOME CONTROLS',
+      title: 'Schedules',
+      subtitle: state.receivedAt === null
+        ? 'Connecting to your home…'
+        : `${totalValves} radiator valves · ${scheduledLightGroups} light groups · ${scheduledPlugCount} plug automations`,
+    },
     'energy/plugs': {
       eyebrow: 'HOME ENERGY',
       title: 'Energy · Plugs',
@@ -220,6 +240,7 @@ export function App({ client }: { client: DashboardClient }) {
     { id: 'lights', label: 'Lights' },
     { id: 'plugs', label: 'Plugs' },
     { id: 'heating', label: 'Heating' },
+    { id: 'schedules', label: 'Schedules' },
     { id: 'energy/plugs', label: 'Energy · Plugs' },
     { id: 'energy/heating', label: 'Energy · Heat' },
     { id: 'provisioning', label: 'Provisioning', badge: provAttention > 0 ? String(provAttention) : undefined, warn: provAttention > 0 },
@@ -303,6 +324,15 @@ export function App({ client }: { client: DashboardClient }) {
           >
             <span>Heating</span>
             <span className="nav-count">{totalValves} TRVs</span>
+          </a>
+          <a
+            href="#schedules"
+            className="nav-btn"
+            aria-current={page === 'schedules' ? 'page' : undefined}
+            onClick={event => { event.preventDefault(); navigate('schedules'); }}
+          >
+            <span>Schedules</span>
+            <span className="nav-count">{scheduledTotal > 0 ? scheduledTotal : '24h'}</span>
           </a>
         </nav>
 
@@ -418,6 +448,7 @@ export function App({ client }: { client: DashboardClient }) {
             onSearchChange={setSearch}
             client={client}
             onOpenLog={openEntityLog}
+            onOpenSchedules={() => navigate('schedules')}
           />
         ) : page === 'plugs' ? (
           <PlugsView
@@ -429,6 +460,7 @@ export function App({ client }: { client: DashboardClient }) {
             onSearchChange={setSearch}
             client={client}
             onOpenLog={openEntityLog}
+            onOpenSchedules={() => navigate('schedules')}
           />
         ) : page === 'heating' ? (
           <HeatingView
@@ -439,6 +471,12 @@ export function App({ client }: { client: DashboardClient }) {
             onSearchChange={setSearch}
             client={client}
             onOpenLog={openEntityLog}
+            onOpenSchedules={() => navigate('schedules')}
+          />
+        ) : page === 'schedules' ? (
+          <SchedulesView
+            state={state}
+            onJump={(targetPage, queryText) => navigate(targetPage, queryText)}
           />
         ) : page === 'energy/plugs' ? (
           <EnergyPlugs state={state} plugs={filteredPlugsForEnergy} client={client} />

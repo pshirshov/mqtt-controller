@@ -299,6 +299,7 @@ export function LightsView({
   onSearchChange,
   client,
   onOpenLog,
+  onOpenSchedules,
 }: {
   rooms: Timed<Room>[];
   lights: Timed<Light>[];
@@ -308,6 +309,7 @@ export function LightsView({
   onSearchChange: (value: string) => void;
   client: DashboardClient;
   onOpenLog: (entity: string, title: string) => void;
+  onOpenSchedules: () => void;
 }) {
   const [filter, setFilter] = useState<LightsFilter>('all');
   const [compact, setCompact] = useState(true);
@@ -373,6 +375,13 @@ export function LightsView({
       </div>
 
       <div className="toolbar-right">
+        <a
+          href="#schedules"
+          className="schedules-link"
+          onClick={event => { event.preventDefault(); onOpenSchedules(); }}
+        >
+          View all schedules →
+        </a>
         <button type="button" className="button sm" onClick={() => setCompact(v => !v)}>
           Density: {compact ? 'Compact' : 'Detailed TASS'}
         </button>

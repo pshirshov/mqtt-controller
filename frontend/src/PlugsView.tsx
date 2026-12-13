@@ -287,6 +287,7 @@ export function PlugsView({
   onSearchChange,
   client,
   onOpenLog,
+  onOpenSchedules,
 }: {
   allPlugs: Timed<Plug>[];
   plugHistories: ReadonlyMap<string, HistoryStatus<PlugPowerHistory>>;
@@ -296,6 +297,7 @@ export function PlugsView({
   onSearchChange: (value: string) => void;
   client: DashboardClient;
   onOpenLog: (entity: string, title: string) => void;
+  onOpenSchedules: () => void;
 }) {
   const [filter, setFilter] = useState<PlugsFilter>('all');
   const [sort, setSort] = useState<PlugsSort>('room');
@@ -367,6 +369,13 @@ export function PlugsView({
       </div>
 
       <div className="toolbar-right">
+        <a
+          href="#schedules"
+          className="schedules-link"
+          onClick={event => { event.preventDefault(); onOpenSchedules(); }}
+        >
+          View all schedules →
+        </a>
         <select className="select-sm" aria-label="Sort plugs" value={sort} onChange={event => setSort(event.target.value as PlugsSort)}>
           <option value="room">Sort: Room</option>
           <option value="watts">Sort: Live Power ↓</option>
